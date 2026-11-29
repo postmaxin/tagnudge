@@ -60,6 +60,10 @@ ghcr.io) are contacted anonymously. Each tag lookup has its own timeout
 (`--resolve-timeout`, default 30s), so a hung upstream registry fails only
 that tag, and releases that depend on it are skipped for that sweep.
 
+No `imagePullSecrets` are needed on meky: its nodes pull `oci.crackerjack.net`
+through containerd's registry config with the `cluster` account. Other clusters
+need a pull secret for the tagnudge image itself.
+
 Metrics: `tagnudge_image_outdated`, `tagnudge_image_tag_digest_since_timestamp_seconds`,
 `tagnudge_image_resolve_failed`, `tagnudge_nudge_total{result}`,
 `tagnudge_last_sweep_timestamp_seconds`, `tagnudge_sweep_failures_total`,

@@ -11,6 +11,6 @@ RUN test -z "$(gofmt -l .)" && go vet ./... && go test ./...
 
 FROM gcr.io/distroless/static-debian12:nonroot AS final
 COPY --from=build /out/tagnudge /tagnudge
-USER nonroot:nonroot
+USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/tagnudge"]

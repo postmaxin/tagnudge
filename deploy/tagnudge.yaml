@@ -59,6 +59,9 @@ spec:
       serviceAccountName: tagnudge
       securityContext:
         runAsNonRoot: true
+        # Numeric, matching the image's USER: kubelet cannot verify a named user.
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: tagnudge
