@@ -40,6 +40,10 @@ type Snapshot struct {
 	Resolved map[string]string
 	// Failed maps imageref Key to its resolve error.
 	Failed map[string]error
+	// ParseFailed maps an image string that could not be parsed to its error.
+	// Such an image is in no ImageStatus, so consumers that must not act on a
+	// workload they cannot fully see have to check it.
+	ParseFailed map[string]error
 }
 
 // Sweeper runs sweeps. It is safe for one goroutine to call Sweep at a time.
@@ -47,7 +51,10 @@ type Sweeper struct {
 	Lister      inventory.Lister
 	Resolver    registry.Resolver
 	Concurrency int
-	Now         func() time.Time
+	// ResolveTimeout bounds each tag lookup, so one hung registry becomes a
+	// per-tag failure instead of stalling the whole pass. Zero means 30s.
+	ResolveTimeout time.Duration
+	Now            func() time.Time
 
 	seen map[string]seenDigest
 }
@@ -59,7 +66,7 @@ type seenDigest struct {
 
 // Sweep lists all workloads and resolves each distinct tag once. Images pinned
 // by digest and images that fail to parse are skipped (parse failures are
-// reported in Failed under the raw image string). Resolve failures do not fail
+// reported in ParseFailed). Resolve failures do not fail
 // the sweep; they are reported per tag.
 func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 	now := time.Now
@@ -73,7 +80,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("list workloads: %w", err)
 	}
-	snap := Snapshot{At: now(), Workloads: workloads, Resolved: map[string]string{}, Failed: map[string]error{}}
+	snap := Snapshot{At: now(), Workloads: workloads, Resolved: map[string]string{}, Failed: map[string]error{}, ParseFailed: map[string]error{}}
 
 	type item struct {
 		w   inventory.Workload
@@ -89,7 +96,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 				continue
 			}
 			if err != nil {
-				snap.Failed[img] = err
+				snap.ParseFailed[img] = err
 				continue
 			}
 			refs[ref.Key()] = ref
@@ -108,6 +115,10 @@ func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 	if workers <= 0 {
 		workers = 8
 	}
+	timeout := s.ResolveTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
 	sem := make(chan struct{}, workers)
 	for key, ref := range refs {
 		wg.Add(1)
@@ -115,7 +126,9 @@ func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			d, err := s.Resolver.Digest(ctx, ref.Key())
+			rctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			d, err := s.Resolver.Digest(rctx, ref.Key())
 			mu.Lock()
 			results[key] = result{d, err}
 			mu.Unlock()

@@ -3,6 +3,7 @@ package sweep
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,7 +101,7 @@ func TestSweepBadImageIsReportedNotFatal(t *testing.T) {
 	ws := []inventory.Workload{{Namespace: "a", Kind: "Deployment", Name: "x", Images: []string{"Not A Ref!"}}}
 	s := &Sweeper{Lister: &fakeLister{ws}, Resolver: &fakeResolver{}}
 	snap, err := s.Sweep(context.Background())
-	if err != nil || snap.Failed["Not A Ref!"] == nil || len(snap.Statuses) != 0 {
+	if err != nil || snap.ParseFailed["Not A Ref!"] == nil || len(snap.Statuses) != 0 {
 		t.Fatalf("err=%v snap=%+v", err, snap)
 	}
 }
@@ -156,3 +157,35 @@ func TestSweepListFailure(t *testing.T) {
 type failLister struct{}
 
 func (failLister) List(context.Context) ([]inventory.Workload, error) { return nil, errors.New("nope") }
+
+type hangResolver struct{ fakeResolver }
+
+func (h *hangResolver) Digest(ctx context.Context, ref string) (string, error) {
+	if strings.HasPrefix(ref, "ghcr.io/") {
+		<-ctx.Done() // a registry that never answers
+		return "", ctx.Err()
+	}
+	return h.fakeResolver.Digest(ctx, ref)
+}
+
+func TestHungRegistryBecomesPerTagFailure(t *testing.T) {
+	ws := []inventory.Workload{{Namespace: "a", Kind: "Deployment", Name: "x",
+		Images: []string{"oci.crackerjack.net/findster/api:meky", "ghcr.io/x/y:1"}}}
+	res := &hangResolver{fakeResolver{digest: map[string]string{ours + ":meky": "sha256:new"}}}
+	s := &Sweeper{Lister: &fakeLister{ws}, Resolver: res, ResolveTimeout: 50 * time.Millisecond}
+
+	// The outer deadline is far longer than the per-tag timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	snap, err := s.Sweep(ctx)
+	if err != nil {
+		t.Fatalf("a hung registry must not fail the sweep: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("sweep took %v", time.Since(start))
+	}
+	if snap.Resolved[ours+":meky"] != "sha256:new" || snap.Failed["ghcr.io/x/y:1"] == nil {
+		t.Errorf("resolved=%v failed=%v", snap.Resolved, snap.Failed)
+	}
+}
