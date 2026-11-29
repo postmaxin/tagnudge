@@ -37,6 +37,9 @@ var HelmReleaseGVR = schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io"
 type Client struct {
 	Dynamic dynamic.Interface
 	GVR     schema.GroupVersionResource
+	// DryRun sends server-side dry-run applies: validated and conflict-checked,
+	// never persisted.
+	DryRun bool
 }
 
 func (c *Client) gvr() schema.GroupVersionResource {
@@ -71,8 +74,12 @@ func (c *Client) Apply(ctx context.Context, plan policy.Plan) error {
 		return err
 	}
 	force := false
+	opts := metav1.PatchOptions{FieldManager: FieldManager, Force: &force}
+	if c.DryRun {
+		opts.DryRun = []string{metav1.DryRunAll}
+	}
 	_, err = c.Dynamic.Resource(c.gvr()).Namespace(plan.Release.Namespace).Patch(ctx, plan.Release.Name,
-		types.ApplyPatchType, body, metav1.PatchOptions{FieldManager: FieldManager, Force: &force})
+		types.ApplyPatchType, body, opts)
 	if apierrors.IsConflict(err) {
 		return fmt.Errorf("%w: %v", ErrConflict, err)
 	}

@@ -178,3 +178,19 @@ func TestTargetNameIsRegexEscaped(t *testing.T) {
 		t.Errorf("patch document must keep the literal name: %s", p.Patch)
 	}
 }
+
+func TestApplyDryRun(t *testing.T) {
+	c, fc := newClient()
+	c.DryRun = true
+	var got k8stesting.PatchActionImpl
+	fc.PrependReactor("patch", "helmreleases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		got = a.(k8stesting.PatchActionImpl)
+		return true, hr("flux-system", "findster", nil), nil
+	})
+	if err := c.Apply(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.PatchOptions.DryRun) != 1 || got.PatchOptions.DryRun[0] != "All" {
+		t.Errorf("dry run = %v", got.PatchOptions.DryRun)
+	}
+}

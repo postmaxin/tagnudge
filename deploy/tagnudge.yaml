@@ -1,0 +1,80 @@
+# Example manifests for the meky cluster. Not applied by this repo.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tagnudge
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tagnudge
+  namespace: tagnudge
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tagnudge
+rules:
+  # Sweep: read every workload and its pods (running digests come from pod status).
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  # Act: read HelmReleases (opt-in annotation) and server-side apply the patch.
+  - apiGroups: ["helm.toolkit.fluxcd.io"]
+    resources: ["helmreleases"]
+    verbs: ["list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tagnudge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tagnudge
+subjects:
+  - kind: ServiceAccount
+    name: tagnudge
+    namespace: tagnudge
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tagnudge
+  namespace: tagnudge
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: tagnudge}
+  template:
+    metadata:
+      labels: {app: tagnudge}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      serviceAccountName: tagnudge
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: tagnudge
+          image: oci.crackerjack.net/tagnudge:meky
+          # Start with --dry-run, check the logs and metrics, then remove it.
+          args: ["--dry-run"]
+          ports:
+            - {name: http, containerPort: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
