@@ -139,10 +139,20 @@ func (k *Kube) running(ctx context.Context, ns string, sel *metav1.LabelSelector
 	}
 	sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
 	for _, p := range pods.Items {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue // terminal pods keep stale digests until garbage collected
+		}
+		declared := map[string]string{} // container name -> image the pod was created with
+		for _, cs := range [][]corev1.Container{p.Spec.InitContainers, p.Spec.Containers} {
+			for _, c := range cs {
+				declared[c.Name] = c.Image
+			}
+		}
 		statuses := append(append([]corev1.ContainerStatus{}, p.Status.InitContainerStatuses...), p.Status.ContainerStatuses...)
 		for _, st := range statuses {
 			img, ok := want[st.Name]
-			if !ok {
+			// A pod from before a template change still runs the old image.
+			if !ok || declared[st.Name] != img {
 				continue
 			}
 			if _, done := out[img]; done {

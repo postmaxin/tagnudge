@@ -41,6 +41,13 @@ func TestList(t *testing.T) {
 	pod := func(name, api string) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "findster", Name: name, Labels: map[string]string{"app": "api"}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
+				Containers: []corev1.Container{
+					{Name: "api", Image: "oci.crackerjack.net/findster/api:meky"},
+					{Name: "sidecar", Image: "busybox"},
+				},
+			},
 			Status: corev1.PodStatus{
 				InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", ImageID: "docker.io/library/busybox@sha256:bb"}},
 				ContainerStatuses: []corev1.ContainerStatus{
@@ -99,5 +106,33 @@ func TestDigestOf(t *testing.T) {
 		if got := digestOf(in); got != want {
 			t.Errorf("digestOf(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestRunningIgnoresTerminalAndStalePods(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "n", Name: "api"},
+		Spec: appsv1.DeploymentSpec{Selector: sel, Template: corev1.PodTemplateSpec{Spec: podSpec(
+			corev1.Container{Name: "api", Image: "reg/api:new"})}},
+	}
+	pod := func(name, image, id string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "n", Name: name, Labels: map[string]string{"app": "api"}},
+			Spec:       podSpec(corev1.Container{Name: "api", Image: image}),
+			Status: corev1.PodStatus{Phase: phase,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "api", ImageID: id}}},
+		}
+	}
+	cs := fake.NewSimpleClientset(dep,
+		pod("a-failed", "reg/api:new", "reg/api@sha256:failed", corev1.PodFailed),
+		pod("b-old-template", "reg/api:old", "reg/api@sha256:old", corev1.PodRunning),
+		pod("c-current", "reg/api:new", "reg/api@sha256:current", corev1.PodRunning))
+	got, err := (&Kube{Client: cs}).List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := got[0].Running["reg/api:new"]; d != "sha256:current" {
+		t.Errorf("running = %q, want sha256:current", d)
 	}
 }

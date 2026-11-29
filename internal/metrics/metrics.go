@@ -2,6 +2,8 @@
 package metrics
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/postmaxin/tagnudge/internal/sweep"
@@ -58,6 +60,15 @@ func (m *Metrics) Update(snap sweep.Snapshot) {
 	m.outdated.Reset()
 	m.sinceMoved.Reset()
 	m.resolveErrors.Reset()
+	// Distinct references can share a label tuple (redis:7 and
+	// index.docker.io/library/redis:7); combine them so the last Set cannot
+	// hide an outdated one.
+	type group struct {
+		labels   prometheus.Labels
+		outdated bool
+		since    time.Time
+	}
+	groups := map[string]*group{}
 	for _, st := range snap.Statuses {
 		if st.Err != nil {
 			continue
@@ -68,12 +79,24 @@ func (m *Metrics) Update(snap sweep.Snapshot) {
 			"image":     st.Ref.Repository,
 			"tag":       st.Ref.Tag,
 		}
+		k := labels["namespace"] + "|" + labels["workload"] + "|" + labels["image"] + "|" + labels["tag"]
+		g := groups[k]
+		if g == nil {
+			g = &group{labels: labels, since: st.Since}
+			groups[k] = g
+		}
+		g.outdated = g.outdated || st.Outdated
+		if st.Since.After(g.since) {
+			g.since = st.Since
+		}
+	}
+	for _, g := range groups {
 		v := 0.0
-		if st.Outdated {
+		if g.outdated {
 			v = 1
 		}
-		m.outdated.With(labels).Set(v)
-		m.sinceMoved.With(labels).Set(float64(st.Since.Unix()))
+		m.outdated.With(g.labels).Set(v)
+		m.sinceMoved.With(g.labels).Set(float64(g.since.Unix()))
 	}
 	for key := range snap.Failed {
 		m.resolveErrors.WithLabelValues(key).Set(1)

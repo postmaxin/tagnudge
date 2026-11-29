@@ -63,3 +63,21 @@ func TestUnresolvedImagesHaveNoOutdatedSeries(t *testing.T) {
 		t.Errorf("series = %d", n)
 	}
 }
+
+func TestSharedLabelsAreCombinedWithOr(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := New(reg)
+	// Same label tuple; the outdated one sorts first and the current one last.
+	m.Update(sweep.Snapshot{At: time.Unix(1, 0), Statuses: []sweep.ImageStatus{
+		status("a", "x", "index.docker.io/library/redis:7", true),
+		status("a", "x", "redis:7", false),
+	}})
+	want := `
+# HELP tagnudge_image_outdated 1 if the digest the workload's pods run differs from the digest the image tag points at now.
+# TYPE tagnudge_image_outdated gauge
+tagnudge_image_outdated{image="index.docker.io/library/redis",namespace="a",tag="7",workload="Deployment/x"} 1
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want), "tagnudge_image_outdated"); err != nil {
+		t.Fatal(err)
+	}
+}
