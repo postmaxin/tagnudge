@@ -111,6 +111,22 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 				ids = append(ids, id)
 			}
 			sort.Strings(ids)
+			// The patch target selects by kind and name only (the namespace a
+			// chart's resources get is not visible to a post-renderer), so a
+			// same-kind, same-name workload in another namespace would be hit
+			// too. Leave such releases alone.
+			seenName := map[string]bool{}
+			for _, w := range workloads[rel.Ref] {
+				k := w.Kind + "/" + w.Name
+				if seenName[k] {
+					plan.Skip = "workloads named " + k + " exist in several namespaces; patch target cannot tell them apart"
+				}
+				seenName[k] = true
+			}
+			if plan.Skip != "" {
+				plans = append(plans, plan)
+				continue
+			}
 			for _, id := range ids {
 				w := workloads[rel.Ref][id]
 				plan.Workloads = append(plan.Workloads, WorkloadNudge{Kind: w.Kind, Name: w.Name, Digests: hash(perWorkload[id])})

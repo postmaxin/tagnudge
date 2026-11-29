@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -90,7 +91,8 @@ func ApplyBody(gvr schema.GroupVersionResource, plan policy.Plan) ([]byte, error
 			return nil, err
 		}
 		patches = append(patches, map[string]any{
-			"target": map[string]any{"kind": w.Kind, "name": w.Name},
+			// target.name is an anchored regular expression in kustomize.
+			"target": map[string]any{"kind": w.Kind, "name": regexp.QuoteMeta(w.Name)},
 			"patch":  patch,
 		})
 	}

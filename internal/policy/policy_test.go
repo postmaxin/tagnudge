@@ -131,3 +131,13 @@ func TestPlansAreSortedAndNoInScopeMeansNoPlan(t *testing.T) {
 		t.Errorf("no in-scope images must not plan: %+v", plans)
 	}
 }
+
+func TestSameNameInTwoNamespacesSkipsRelease(t *testing.T) {
+	a := st(relA, "Deployment", "api", own+"/a:meky", "sha256:1")
+	b := st(relA, "Deployment", "api", "redis:7", "sha256:2")
+	b.Workload.Namespace = "other"
+	plans := Build(snapOf(a, b), []Release{enabled(relA, "")}, own)
+	if len(plans) != 1 || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
+		t.Fatalf("plans = %+v", plans)
+	}
+}

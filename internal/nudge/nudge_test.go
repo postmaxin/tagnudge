@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -146,5 +147,34 @@ func TestPatchRejectsOddWorkloadNames(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "unsupported") {
 			t.Errorf("name %q: err = %v", n, err)
 		}
+	}
+}
+
+func TestTargetNameIsRegexEscaped(t *testing.T) {
+	body, err := ApplyBody(HelmReleaseGVR, policy.Plan{Workloads: []policy.WorkloadNudge{{Kind: "Deployment", Name: "api.v1", Digests: "x"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj struct {
+		Spec struct {
+			PostRenderers []struct {
+				Kustomize struct {
+					Patches []struct {
+						Target map[string]string `json:"target"`
+						Patch  string            `json:"patch"`
+					} `json:"patches"`
+				} `json:"kustomize"`
+			} `json:"postRenderers"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatal(err)
+	}
+	p := obj.Spec.PostRenderers[0].Kustomize.Patches[0]
+	if p.Target["name"] != regexp.QuoteMeta("api.v1") || p.Target["name"] == "api.v1" {
+		t.Errorf("target name not escaped: %q", p.Target["name"])
+	}
+	if !strings.Contains(p.Patch, `"name":"api.v1"`) {
+		t.Errorf("patch document must keep the literal name: %s", p.Patch)
 	}
 }
