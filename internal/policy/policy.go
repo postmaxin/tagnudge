@@ -1,0 +1,138 @@
+// Package policy decides which workloads tagnudge may nudge and with what value.
+package policy
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"sort"
+	"strings"
+
+	"github.com/postmaxin/tagnudge/internal/inventory"
+	"github.com/postmaxin/tagnudge/internal/sweep"
+)
+
+// Annotations on a HelmRelease.
+const (
+	// EnabledAnnotation opts the release in when its value is "true".
+	EnabledAnnotation = "tagnudge.crackerjack.im/enabled"
+	// ExtraAnnotation adds registries or repository prefixes (comma-separated)
+	// whose floating tags are followed in addition to the own registry.
+	ExtraAnnotation = "tagnudge.crackerjack.im/extra-images"
+)
+
+// Release is a HelmRelease as far as policy cares.
+type Release struct {
+	Ref         inventory.ReleaseRef
+	Annotations map[string]string
+}
+
+// Enabled reports whether the release opted in.
+func (r Release) Enabled() bool { return r.Annotations[EnabledAnnotation] == "true" }
+
+// Scope returns the registry or repository prefixes the release follows:
+// ownRegistry plus the release's extra-images annotation.
+func (r Release) Scope(ownRegistry string) []string {
+	scope := []string{ownRegistry}
+	for _, p := range strings.Split(r.Annotations[ExtraAnnotation], ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			scope = append(scope, p)
+		}
+	}
+	return scope
+}
+
+// WorkloadNudge is the value to assert on one workload's pod template.
+type WorkloadNudge struct {
+	Kind string
+	Name string
+	// Digests is the hash of the in-scope image digests of the workload. It
+	// changes if and only if one of those digests changes.
+	Digests string
+}
+
+// Plan is what to assert on one opted-in release.
+type Plan struct {
+	Release   inventory.ReleaseRef
+	Workloads []WorkloadNudge
+	// Skip is non-empty when the release must be left alone this sweep, with
+	// the reason. A skipped release is never partially applied: the patch list
+	// is atomic, and dropping a workload's patch would remove its annotation
+	// and roll its pods.
+	Skip string
+}
+
+// Build returns one Plan per enabled release that has at least one in-scope
+// image. Releases without in-scope images get no plan. Plans are sorted by
+// release.
+func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
+	byRelease := map[inventory.ReleaseRef][]sweep.ImageStatus{}
+	workloads := map[inventory.ReleaseRef]map[string]inventory.Workload{}
+	for _, w := range snap.Workloads {
+		if w.Release == nil {
+			continue
+		}
+		if workloads[*w.Release] == nil {
+			workloads[*w.Release] = map[string]inventory.Workload{}
+		}
+		workloads[*w.Release][w.ID()] = w
+	}
+	for _, st := range snap.Statuses {
+		if st.Workload.Release != nil {
+			byRelease[*st.Workload.Release] = append(byRelease[*st.Workload.Release], st)
+		}
+	}
+
+	var plans []Plan
+	for _, rel := range releases {
+		if !rel.Enabled() {
+			continue
+		}
+		scope := rel.Scope(ownRegistry)
+		perWorkload := map[string][]string{} // workload ID -> "image=digest" lines
+		skip := ""
+		for _, st := range byRelease[rel.Ref] {
+			if !inScope(st, scope) {
+				continue
+			}
+			if st.Err != nil {
+				skip = "cannot resolve " + st.Ref.Key() + ": " + st.Err.Error()
+				continue
+			}
+			id := st.Workload.ID()
+			perWorkload[id] = append(perWorkload[id], st.Ref.Key()+"="+st.Digest)
+		}
+		if len(perWorkload) == 0 && skip == "" {
+			continue
+		}
+		plan := Plan{Release: rel.Ref, Skip: skip}
+		if skip == "" {
+			ids := make([]string, 0, len(perWorkload))
+			for id := range perWorkload {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			for _, id := range ids {
+				w := workloads[rel.Ref][id]
+				plan.Workloads = append(plan.Workloads, WorkloadNudge{Kind: w.Kind, Name: w.Name, Digests: hash(perWorkload[id])})
+			}
+		}
+		plans = append(plans, plan)
+	}
+	sort.Slice(plans, func(i, j int) bool { return plans[i].Release.String() < plans[j].Release.String() })
+	return plans
+}
+
+func inScope(st sweep.ImageStatus, scope []string) bool {
+	for _, p := range scope {
+		if st.Ref.Matches(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hash(lines []string) string {
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])[:16]
+}

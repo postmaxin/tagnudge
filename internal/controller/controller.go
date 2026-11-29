@@ -1,0 +1,93 @@
+// Package controller runs one sweep-and-nudge pass.
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/postmaxin/tagnudge/internal/metrics"
+	"github.com/postmaxin/tagnudge/internal/nudge"
+	"github.com/postmaxin/tagnudge/internal/policy"
+	"github.com/postmaxin/tagnudge/internal/sweep"
+)
+
+// Releases lists HelmReleases and applies nudges.
+type Releases interface {
+	Releases(ctx context.Context) ([]policy.Release, error)
+	Apply(ctx context.Context, plan policy.Plan) error
+}
+
+// Controller ties the sweep, metrics, policy and nudge together.
+type Controller struct {
+	Sweeper     *sweep.Sweeper
+	Metrics     *metrics.Metrics
+	Releases    Releases
+	OwnRegistry string
+	Log         *slog.Logger
+	// NudgeResult counts apply outcomes by result: applied, conflict, error, skipped.
+	NudgeResult *prometheus.CounterVec
+}
+
+// NewNudgeResult registers the nudge outcome counter on reg.
+func NewNudgeResult(reg prometheus.Registerer) *prometheus.CounterVec {
+	c := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tagnudge_nudge_total",
+		Help: "Nudge attempts per HelmRelease by result: applied, conflict, error, skipped.",
+	}, []string{"namespace", "release", "result"})
+	reg.MustRegister(c)
+	return c
+}
+
+// Run does one pass. Sweep and metrics always happen; nudging is attempted for
+// every opted-in release every pass, because the postRenderers list is atomic
+// and another manifest can overwrite it. Re-asserting an unchanged value does
+// not roll pods. An error is returned only when the sweep itself failed.
+func (c *Controller) Run(ctx context.Context) error {
+	snap, err := c.Sweeper.Sweep(ctx)
+	if err != nil {
+		c.Metrics.SweepFailed()
+		return fmt.Errorf("sweep: %w", err)
+	}
+	c.Metrics.Update(snap)
+
+	releases, err := c.Releases.Releases(ctx)
+	if err != nil {
+		// Metrics are still good; acting needs the release list.
+		c.Log.Error("list helmreleases", "err", err)
+		return nil
+	}
+	for _, plan := range policy.Build(snap, releases, c.OwnRegistry) {
+		c.nudge(ctx, plan)
+	}
+	return nil
+}
+
+func (c *Controller) count(plan policy.Plan, result string) {
+	if c.NudgeResult != nil {
+		c.NudgeResult.WithLabelValues(plan.Release.Namespace, plan.Release.Name, result).Inc()
+	}
+}
+
+func (c *Controller) nudge(ctx context.Context, plan policy.Plan) {
+	log := c.Log.With("release", plan.Release.String())
+	if plan.Skip != "" {
+		log.Warn("not nudging this sweep", "reason", plan.Skip)
+		c.count(plan, "skipped")
+		return
+	}
+	err := c.Releases.Apply(ctx, plan)
+	switch {
+	case err == nil:
+		c.count(plan, "applied")
+	case errors.Is(err, nudge.ErrConflict):
+		log.Warn("cannot nudge: another field manager owns spec.postRenderers", "err", err)
+		c.count(plan, "conflict")
+	default:
+		log.Error("nudge failed", "err", err)
+		c.count(plan, "error")
+	}
+}
