@@ -41,6 +41,10 @@ func main() {
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if *interval <= 0 {
+		log.Error("--interval must be positive", "interval", interval.String())
+		os.Exit(2)
+	}
 
 	cfg, err := restConfig(*kubeconfig)
 	if err != nil {
@@ -95,7 +99,11 @@ func main() {
 
 	log.Info("starting", "interval", interval.String(), "ownRegistry", *ownRegistry, "dryRun", *dryRun)
 	pass := func() {
-		if err := ctrl.Run(ctx); err != nil {
+		// A pass must end before the next one is due, so a registry or API
+		// server that stops answering cannot stall sweeps forever.
+		passCtx, cancel := context.WithTimeout(ctx, *interval)
+		defer cancel()
+		if err := ctrl.Run(passCtx); err != nil {
 			if ctx.Err() == nil {
 				log.Error("pass failed", "err", err)
 			}
