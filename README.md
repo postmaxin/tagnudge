@@ -26,7 +26,7 @@ postmaxin/network.
 
 ```
 tagnudge [--interval 5m] [--listen :8080] [--own-registry oci.crackerjack.net]
-         [--insecure-registries host,...] [--helmrelease-version v2]
+         [--insecure-registries host,...] [--helmrelease-version v2] [--resolve-timeout 30s]
          [--dry-run] [--kubeconfig path]
 ```
 
@@ -35,6 +35,30 @@ and again if none has in 3 intervals). `--dry-run` sends server-side dry-run
 applies, so conflicts and validation errors show up without changing anything.
 Example manifests (RBAC, Deployment) are in `deploy/`. Releases opted in should
 carry no `postRenderers` of their own.
+
+### Registry credentials (required)
+
+zot allows no anonymous reads, so without credentials every HEAD to
+`oci.crackerjack.net` fails with 401 and no release is ever nudged. tagnudge
+uses the standard docker keychain: mount a `config.json` and point
+`DOCKER_CONFIG` at its directory (the example Deployment mounts the Secret
+`tagnudge-registry` at `/registry`). Create it from the read-only `cluster`
+account without printing the password, on meky:
+
+```
+kubectl create namespace tagnudge --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n oci get secret zot-machine-accounts -o jsonpath='{.data.cluster-password}' \
+  | base64 -d | python3 deploy/registry-config.py oci.crackerjack.net \
+  | kubectl -n tagnudge create secret generic tagnudge-registry --from-file=config.json=/dev/stdin
+```
+
+Credentials go over HTTPS: go-containerregistry picks plain HTTP only for
+registry names that are an RFC1918 address literal, `localhost` or `*.local`,
+so `oci.crackerjack.net/...` uses TLS (through Traefik). Do not put
+`oci.crackerjack.net` in `--insecure-registries`. Upstream registries (docker.io,
+ghcr.io) are contacted anonymously. Each tag lookup has its own timeout
+(`--resolve-timeout`, default 30s), so a hung upstream registry fails only
+that tag, and releases that depend on it are skipped for that sweep.
 
 Metrics: `tagnudge_image_outdated`, `tagnudge_image_tag_digest_since_timestamp_seconds`,
 `tagnudge_image_resolve_failed`, `tagnudge_nudge_total{result}`,

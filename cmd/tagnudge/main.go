@@ -31,6 +31,7 @@ import (
 
 func main() {
 	var (
+		resolveTO   = flag.Duration("resolve-timeout", 30*time.Second, "time limit for each image tag lookup")
 		interval    = flag.Duration("interval", 5*time.Minute, "time between sweeps")
 		listen      = flag.String("listen", ":8080", "address for /metrics, /healthz and /readyz")
 		ownRegistry = flag.String("own-registry", "oci.crackerjack.net", "registry whose tags are followed in opted-in releases")
@@ -41,6 +42,10 @@ func main() {
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if *resolveTO <= 0 {
+		log.Error("--resolve-timeout must be positive", "timeout", resolveTO.String())
+		os.Exit(2)
+	}
 	if *interval <= 0 {
 		log.Error("--interval must be positive", "interval", interval.String())
 		os.Exit(2)
@@ -75,8 +80,9 @@ func main() {
 
 	ctrl := &controller.Controller{
 		Sweeper: &sweep.Sweeper{
-			Lister:   &inventory.Kube{Client: kube},
-			Resolver: &registry.Remote{Insecure: hosts},
+			Lister:         &inventory.Kube{Client: kube},
+			Resolver:       &registry.Remote{Insecure: hosts},
+			ResolveTimeout: *resolveTO,
 		},
 		Metrics:     metrics.New(reg),
 		Releases:    &nudge.Client{Dynamic: dyn, GVR: gvr, DryRun: *dryRun},
@@ -91,9 +97,11 @@ func main() {
 
 	srv := &http.Server{Addr: *listen, Handler: health.Handler(tracker, reg), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	serverFailed := make(chan struct{})
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("http server", "err", err)
+			close(serverFailed)
 			stop()
 		}
 	}()
@@ -127,6 +135,11 @@ loop:
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdown)
+	select {
+	case <-serverFailed:
+		os.Exit(1) // let the supervisor restart us
+	default:
+	}
 }
 
 func restConfig(kubeconfig string) (*rest.Config, error) {
