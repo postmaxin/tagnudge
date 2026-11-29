@@ -1,0 +1,138 @@
+package inventory
+
+import (
+	"context"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func podSpec(containers ...corev1.Container) corev1.PodSpec {
+	return corev1.PodSpec{Containers: containers}
+}
+
+func TestList(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "findster", Name: "api", Labels: map[string]string{
+			HelmNameLabel: "findster", HelmNamespaceLabel: "flux-system",
+		}},
+		Spec: appsv1.DeploymentSpec{Selector: sel, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
+			Containers: []corev1.Container{
+				{Name: "api", Image: "oci.crackerjack.net/findster/api:meky"},
+				{Name: "sidecar", Image: "busybox"},
+			},
+		}}},
+	}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "db", Name: "pg"},
+		Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: podSpec(
+			corev1.Container{Name: "pg", Image: "postgres:16"})}},
+	}
+	ds := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "kube-system", Name: "agent"},
+		Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: podSpec(
+			corev1.Container{Name: "a", Image: "ghcr.io/x/y@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"})}},
+	}
+	pod := func(name, api string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "findster", Name: name, Labels: map[string]string{"app": "api"}},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
+				Containers: []corev1.Container{
+					{Name: "api", Image: "oci.crackerjack.net/findster/api:meky"},
+					{Name: "sidecar", Image: "busybox"},
+				},
+			},
+			Status: corev1.PodStatus{
+				InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", ImageID: "docker.io/library/busybox@sha256:bb"}},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{Name: "api", ImageID: api},
+					{Name: "sidecar", ImageID: "docker.io/library/busybox@sha256:bb"},
+				},
+			},
+		}
+	}
+	other := pod("other", "x@sha256:zz")
+	other.Labels = map[string]string{"app": "other"}
+	cs := fake.NewSimpleClientset(dep, sts, ds,
+		pod("api-1", "oci.crackerjack.net/findster/api@sha256:aa"),
+		pod("api-2", "oci.crackerjack.net/findster/api@sha256:cc"),
+		other)
+
+	got, err := (&Kube{Client: cs}).List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d workloads: %+v", len(got), got)
+	}
+	// Sorted by ID: db/StatefulSet/pg, findster/Deployment/api, kube-system/DaemonSet/agent.
+	if got[0].ID() != "db/StatefulSet/pg" || got[1].ID() != "findster/Deployment/api" || got[2].ID() != "kube-system/DaemonSet/agent" {
+		t.Fatalf("order: %v %v %v", got[0].ID(), got[1].ID(), got[2].ID())
+	}
+	api := got[1]
+	if api.Release == nil || api.Release.String() != "flux-system/findster" {
+		t.Errorf("release = %v", api.Release)
+	}
+	if want := []string{"busybox", "oci.crackerjack.net/findster/api:meky"}; len(api.Images) != 2 || api.Images[0] != want[0] || api.Images[1] != want[1] {
+		t.Errorf("images = %v (init and container duplicates must collapse)", api.Images)
+	}
+	if d := api.Running["oci.crackerjack.net/findster/api:meky"]; d != "sha256:aa" {
+		t.Errorf("running = %q, want first pod by name (sha256:aa)", d)
+	}
+	if d := api.Running["busybox"]; d != "sha256:bb" {
+		t.Errorf("busybox running = %q", d)
+	}
+	if got[0].Release != nil {
+		t.Errorf("sts has no release, got %v", got[0].Release)
+	}
+	if len(got[0].Running) != 0 {
+		t.Errorf("nil selector must yield no running digests: %v", got[0].Running)
+	}
+}
+
+func TestDigestOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"docker.io/library/busybox@sha256:abc": "sha256:abc",
+		"sha256:abc":                           "",
+		"":                                     "",
+		"x@md5:1":                              "",
+	} {
+		if got := digestOf(in); got != want {
+			t.Errorf("digestOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRunningIgnoresTerminalAndStalePods(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "n", Name: "api"},
+		Spec: appsv1.DeploymentSpec{Selector: sel, Template: corev1.PodTemplateSpec{Spec: podSpec(
+			corev1.Container{Name: "api", Image: "reg/api:new"})}},
+	}
+	pod := func(name, image, id string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "n", Name: name, Labels: map[string]string{"app": "api"}},
+			Spec:       podSpec(corev1.Container{Name: "api", Image: image}),
+			Status: corev1.PodStatus{Phase: phase,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "api", ImageID: id}}},
+		}
+	}
+	cs := fake.NewSimpleClientset(dep,
+		pod("a-failed", "reg/api:new", "reg/api@sha256:failed", corev1.PodFailed),
+		pod("b-old-template", "reg/api:old", "reg/api@sha256:old", corev1.PodRunning),
+		pod("c-current", "reg/api:new", "reg/api@sha256:current", corev1.PodRunning))
+	got, err := (&Kube{Client: cs}).List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := got[0].Running["reg/api:new"]; d != "sha256:current" {
+		t.Errorf("running = %q, want sha256:current", d)
+	}
+}
