@@ -141,3 +141,28 @@ func TestSameNameInTwoNamespacesSkipsRelease(t *testing.T) {
 		t.Fatalf("plans = %+v", plans)
 	}
 }
+
+func TestSameDigestUnderADifferentTagKeepsTheValue(t *testing.T) {
+	build := func(image string) string {
+		return Build(snapOf(st(relA, "Deployment", "api", image, "sha256:1")), []Release{enabled(relA, "")}, own)[0].Workloads[0].Digests
+	}
+	if build(own+"/api:meky") != build(own+"/api:stable") {
+		t.Error("retagging to the same digest must not change the value (it would roll pods)")
+	}
+}
+
+func TestUnparseableInScopeImageSkipsRelease(t *testing.T) {
+	snap := snapOf(st(relA, "Deployment", "web", own+"/findster/web:meky", "sha256:9"))
+	snap.Workloads[0].Images = []string{own + "/findster/web:meky", own + "/Bad Image!"}
+	snap.ParseFailed = map[string]error{own + "/Bad Image!": errors.New("bad")}
+	plans := Build(snap, []Release{enabled(relA, "")}, own)
+	if len(plans) != 1 || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
+		t.Fatalf("plans = %+v", plans)
+	}
+	// Out of scope: does not block.
+	snap.Workloads[0].Images = []string{own + "/findster/web:meky", "Not A Ref!"}
+	snap.ParseFailed = map[string]error{"Not A Ref!": errors.New("bad")}
+	if plans := Build(snap, []Release{enabled(relA, "")}, own); len(plans) != 1 || plans[0].Skip != "" {
+		t.Fatalf("out-of-scope parse failure blocked: %+v", plans)
+	}
+}

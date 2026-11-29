@@ -46,7 +46,8 @@ type WorkloadNudge struct {
 	Kind string
 	Name string
 	// Digests is the hash of the in-scope image digests of the workload. It
-	// changes if and only if one of those digests changes.
+	// changes if and only if one of those digests changes (not when a tag name
+	// changes while resolving to the same digest).
 	Digests string
 }
 
@@ -88,8 +89,17 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 			continue
 		}
 		scope := rel.Scope(ownRegistry)
-		perWorkload := map[string][]string{} // workload ID -> "image=digest" lines
+		perWorkload := map[string][]string{} // workload ID -> digests of its in-scope images
 		skip := ""
+		// An in-scope image that does not parse is in no status, but acting on
+		// the release without it would drop its workload's patch.
+		for _, w := range workloads[rel.Ref] {
+			for _, img := range w.Images {
+				if snap.ParseFailed[img] != nil && rawInScope(img, scope) {
+					skip = "cannot parse " + img + ": " + snap.ParseFailed[img].Error()
+				}
+			}
+		}
 		for _, st := range byRelease[rel.Ref] {
 			if !inScope(st, scope) {
 				continue
@@ -99,7 +109,7 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 				continue
 			}
 			id := st.Workload.ID()
-			perWorkload[id] = append(perWorkload[id], st.Ref.Key()+"="+st.Digest)
+			perWorkload[id] = append(perWorkload[id], st.Digest)
 		}
 		if len(perWorkload) == 0 && skip == "" {
 			continue
@@ -136,6 +146,17 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 	}
 	sort.Slice(plans, func(i, j int) bool { return plans[i].Release.String() < plans[j].Release.String() })
 	return plans
+}
+
+// rawInScope is inScope for an image string that could not be parsed.
+func rawInScope(img string, scope []string) bool {
+	for _, p := range scope {
+		p = strings.TrimSuffix(strings.TrimSpace(p), "/")
+		if p != "" && (img == p || strings.HasPrefix(img, p+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func inScope(st sweep.ImageStatus, scope []string) bool {
