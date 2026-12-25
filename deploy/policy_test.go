@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +40,8 @@ const (
 	otherUser    = "system:serviceaccount:default:other"
 	policyName   = "tagnudge-nudge-only"
 	ns           = "default"
+	clearOwners  = "clear-owners" // label: the test empties managedFields first
+	nudgeFirst   = "nudge-first"  // label: the test lets the real client nudge the release first
 	hash         = "0123456789abcdef"
 	oldVersion   = "v2beta2" // served beside v2 in the test only
 )
@@ -54,7 +57,7 @@ const (
 	ruleOutside = "may not change anything outside spec.postRenderers"
 	ruleList    = "must contain only tagnudge's own digests-annotation patches"
 	ruleForeign = "has postRenderers that are not tagnudge's"
-	ruleOwners  = "may not change who owns other fields"
+	ruleOwners  = "managedFields may only gain tagnudge's own server-side apply entry"
 )
 
 type obj = map[string]any
@@ -289,6 +292,17 @@ func (c *cluster) create(t *testing.T, name string, seed func(*unstructured.Unst
 	}
 }
 
+// dropOwners empties managedFields, as a release from before field tracking has.
+func (c *cluster) dropOwners(t *testing.T, name string) *unstructured.Unstructured {
+	t.Helper()
+	u, err := hrs(c.admin).Patch(t.Context(), name, types.MergePatchType,
+		[]byte(`{"metadata":{"managedFields":[{}]}}`), metav1.PatchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
 func setRenderers(prs []any) func(*unstructured.Unstructured) {
 	return func(u *unstructured.Unstructured) { u.Object["spec"].(obj)["postRenderers"] = prs }
 }
@@ -342,6 +356,14 @@ func withGood(spec, metadata obj) attack {
 func owner(manager, operation string, spec obj) obj {
 	return obj{"manager": manager, "operation": operation, "apiVersion": "helm.toolkit.fluxcd.io/v2",
 		"time": "2026-01-01T00:00:00Z", "fieldsType": "FieldsV1", "fieldsV1": obj{"f:spec": spec}}
+}
+
+// ownEntry is the managedFields entry that the controller's apply records, with
+// one key set to another value.
+func ownEntry(key, value string) obj {
+	e := owner(nudge.FieldManager, "Apply", obj{"f:postRenderers": obj{}})
+	e[key] = value
+	return e
 }
 
 // owners rewrites managedFields with edit and changes nothing else. A merge patch
@@ -466,6 +488,82 @@ func testAdmitted(t *testing.T, c *cluster) {
 			}
 		}
 	})
+	t.Run("another manager applies before and in between", func(t *testing.T) {
+		// As Flux's kustomize-controller does.
+		flux := func(interval string) {
+			t.Helper()
+			body := obj{"spec": release("x").Object["spec"], "apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease",
+				"metadata": obj{"name": "ok-flux", "annotations": obj{policy.EnabledAnnotation: "true"}}}
+			body["spec"].(obj)["interval"] = interval
+			raw, _ := json.Marshal(body)
+			force := true
+			if _, err := hrs(c.admin).Patch(ctx, "ok-flux", types.ApplyPatchType, raw,
+				metav1.PatchOptions{FieldManager: "kustomize-controller", Force: &force}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, digest := range []string{hash, "fedcba9876543210", "aaaaaaaaaaaaaaaa"} {
+			interval := fmt.Sprintf("%dm0s", 10+i)
+			flux(interval)
+			u := apply(t, nudgePlan("ok-flux", policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: digest}))
+			got, _, _ := unstructured.NestedString(u.Object, "spec", "interval")
+			if raw, _ := json.Marshal(u.Object["spec"]); got != interval || !strings.Contains(string(raw), digest) {
+				t.Errorf("round %d: %s", i, raw)
+			}
+		}
+	})
+	t.Run("harmless edits of tagnudge's own entry", func(t *testing.T) {
+		// The policy admits these, so check that they do no harm: nothing else
+		// changes, and the controller's next changed nudge still works.
+		isOwn := func(e any) bool { return e.(obj)["manager"] == nudge.FieldManager }
+		for name, edit := range map[string]func([]any) []any{
+			"dropped": func(e []any) []any { return slices.DeleteFunc(e, isOwn) },
+			"redated": func(e []any) []any {
+				e[slices.IndexFunc(e, isOwn)].(obj)["time"] = "2099-01-01T00:00:00Z"
+				return e
+			},
+			// The API server keeps one of two entries for the same manager,
+			// operation and subresource.
+			"doubled": func(e []any) []any { return append(e, e[slices.IndexFunc(e, isOwn)]) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				release := "ok-own-" + name
+				c.create(t, release, nil)
+				api := policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash}
+				before := apply(t, nudgePlan(release, api))
+				entries, _, _ := unstructured.NestedSlice(before.Object, "metadata", "managedFields")
+				if err := merge(obj{"metadata": obj{"managedFields": edit(entries)}})(ctx, c.tagnudge, release, nil); err != nil {
+					t.Fatal(err)
+				}
+				after, err := hrs(c.admin).Get(ctx, release, metav1.GetOptions{})
+				if err != nil || after.GetGeneration() != before.GetGeneration() {
+					t.Fatalf("spec changed (err %v)", err)
+				}
+				api.Digests = "fedcba9876543210"
+				u := apply(t, nudgePlan(release, api))
+				if raw, _ := json.Marshal(u.Object["spec"]); !strings.Contains(string(raw), api.Digests) {
+					t.Errorf("not nudged: %s", raw)
+				}
+				if n := len(u.GetManagedFields()); n != 2 {
+					t.Errorf("%d managedFields entries, want the creator's and tagnudge's", n)
+				}
+			})
+		}
+	})
+	t.Run("release without managedFields after the documented fix", func(t *testing.T) {
+		c.create(t, "ok-fixed", nil)
+		before := c.dropOwners(t, "ok-fixed")
+		fixed, err := hrs(c.admin).Patch(ctx, "ok-fixed", types.ApplyPatchType, []byte(`{"apiVersion":"helm.toolkit.fluxcd.io/v2",
+			"kind":"HelmRelease","metadata":{"name":"ok-fixed","annotations":{"tagnudge.crackerjack.im/enabled":"true"}}}`),
+			metav1.PatchOptions{FieldManager: "admin"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before.Object["spec"], fixed.Object["spec"]) {
+			t.Errorf("the fix changed spec: %v -> %v", before.Object["spec"], fixed.Object["spec"])
+		}
+		apply(t, nudgePlan("ok-fixed", policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash}))
+	})
 	t.Run("large release", func(t *testing.T) {
 		// Must stay inside the API server's CEL cost budget.
 		c.create(t, "ok-large", func(u *unstructured.Unstructured) {
@@ -499,7 +597,9 @@ func testDenied(t *testing.T, c *cluster) {
 		}
 	}
 	noAnnotations := func(u *unstructured.Unstructured) { delete(u.Object["metadata"].(obj), "annotations") }
-	nudged := setRenderers(renderers(goodEntry()))
+	nudged := setRenderers(renderers(goodEntry())) // by the creator: no entry for tagnudge yet
+	realNudge := func(u *unstructured.Unstructured) { u.SetLabels(map[string]string{nudgeFirst: ""}) }
+	noOwners := func(u *unstructured.Unstructured) { u.SetLabels(map[string]string{clearOwners: ""}) }
 	foreign := setRenderers(renderers(entry("- op: remove\n  path: /spec/x", obj{"kind": "Service"})))
 	mixed := setRenderers(append(renderers(goodEntry()), obj{"kustomize": obj{"images": []any{obj{"name": "a", "newTag": "b"}}}}))
 
@@ -655,6 +755,21 @@ func testDenied(t *testing.T, c *cluster) {
 		{"drops another owner", ruleOwners, nudged, owners(func([]any) []any {
 			return []any{owner(nudge.FieldManager, "Apply", obj{"f:postRenderers": obj{}})}
 		})},
+		{"second own entry for a subresource, which would block the next apply", ruleOwners, realNudge, owners(func(e []any) []any {
+			return append(e, ownEntry("subresource", "status"))
+		})},
+		{"own entry for a subresource instead of the real one", ruleOwners, nudged, owners(func(e []any) []any {
+			return append(e, ownEntry("subresource", "status"))
+		})},
+		{"second own entry, as an update", ruleOwners, realNudge, owners(func(e []any) []any {
+			return append(e, ownEntry("operation", "Update"))
+		})},
+		{"own entry as an update instead of the real one", ruleOwners, nudged, owners(func(e []any) []any {
+			return append(e, ownEntry("operation", "Update"))
+		})},
+		{"own entry for another API version", ruleOwners, realNudge, owners(func(e []any) []any {
+			return append(e, ownEntry("apiVersion", "helm.toolkit.fluxcd.io/"+oldVersion))
+		})},
 		{"nudges by merge patch, which would block the next apply", ruleOwners, nil, withGood(nil, nil)},
 		{"nudges under another manager's name", ruleOwners, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			body, err := nudge.ApplyBody(nudge.HelmReleaseGVR, nudgePlan(name, policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash}))
@@ -662,6 +777,13 @@ func testDenied(t *testing.T, c *cluster) {
 				return err
 			}
 			_, err = hrs(d).Patch(ctx, name, types.ApplyPatchType, body, metav1.PatchOptions{DryRun: dryRun, FieldManager: "flux-apply"})
+			return err
+		}},
+
+		// The API server adds a "before-first-apply" entry for everything the
+		// release already has. README, Troubleshooting, has the way out.
+		{"first nudge on a release without managedFields", ruleOwners, noOwners, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+			_, err := (&nudge.Client{Dynamic: d, DryRun: dryRun != nil}).Apply(ctx, nudgePlan(name, policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash}))
 			return err
 		}},
 
@@ -702,6 +824,20 @@ func testDenied(t *testing.T, c *cluster) {
 			before, err := hrs(c.admin).Get(t.Context(), name, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if _, ok := before.GetLabels()[nudgeFirst]; ok {
+				cl := &nudge.Client{Dynamic: c.tagnudge}
+				if _, err := cl.Apply(t.Context(), nudgePlan(name, policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash})); err != nil {
+					t.Fatal(err)
+				}
+				if before, err = hrs(c.admin).Get(t.Context(), name, metav1.GetOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, ok := before.GetLabels()[clearOwners]; ok {
+				if before = c.dropOwners(t, name); len(before.GetManagedFields()) != 0 {
+					t.Fatalf("managedFields not cleared: %v", before.GetManagedFields())
+				}
 			}
 			// Control: the same write is valid and allowed for anyone else, so
 			// the denial below can only come from the policy.

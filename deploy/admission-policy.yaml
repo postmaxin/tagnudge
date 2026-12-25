@@ -62,10 +62,16 @@ spec:
               p.patch.substring(size(h)).matches(r'^[0-9a-f]{16}"[}]{5}$'))
           )
         )
-    # Who owns which fields, in the new and the old object.
-    - name: owners
+    # managedFields, split into tagnudge's entries in the new object, and everyone
+    # else's in the new and the old object.
+    - name: own
       expression: >-
-        [object, oldObject].map(o, has(o.metadata.managedFields) ? o.metadata.managedFields : [])
+        has(object.metadata.managedFields)
+          ? object.metadata.managedFields.filter(m, has(m.manager) && m.manager == 'tagnudge') : []
+    - name: others
+      expression: >-
+        [object, oldObject].map(o, has(o.metadata.managedFields)
+          ? o.metadata.managedFields.filter(m, !has(m.manager) || m.manager != 'tagnudge') : [])
   validations:
     - expression: request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '')
       message: tagnudge may only update existing HelmReleases, not create, delete or touch subresources
@@ -115,18 +121,34 @@ spec:
     # managedFields is writable, and server-side apply trusts it: when a manager
     # applies again and leaves out a field it is recorded as owning, the field is
     # deleted. A forged entry could so make someone else's next apply delete
-    # spec.values, or stop a deletion that should happen. So other managers'
-    # entries must stay as they are, and tagnudge's may only be what its
-    # server-side apply records. This also rules out every other kind of patch,
-    # and applying under another field manager.
+    # spec.values, stop a deletion that should happen, or make tagnudge's own next
+    # apply conflict until a person removes the entry. So other managers' entries
+    # must stay exactly as they are, and tagnudge may have one entry, the one that
+    # its server-side apply records. An entry can carry seven keys:
+    #   manager      tagnudge (that is what selects the entry)
+    #   operation    Apply
+    #   apiVersion   helm.toolkit.fluxcd.io/v2
+    #   fieldsType   FieldsV1
+    #   fieldsV1     spec.postRenderers and nothing else
+    #   subresource  must be absent: with one, the API server takes the entry for
+    #                a different manager, which then conflicts with tagnudge
+    #   time         free: the API server sets it whenever the entry changes, and
+    #                it plays no part in who owns a field
+    # A key that a later Kubernetes adds is denied until it is listed here.
+    # The API server already merges entries that differ only in apiVersion,
+    # fieldsV1 or time, and accepts no other fieldsType. The entry count and the
+    # fieldsType check are here so that the rule does not depend on that.
     - expression: >-
-        variables.owners[0].all(m,
-          has(m.manager) && m.manager == 'tagnudge'
-            ? m.operation == 'Apply' && has(m.fieldsV1) && m.fieldsV1 == {'f:spec': {'f:postRenderers': {}}}
-            : m in variables.owners[1]) &&
-        variables.owners[1].all(m,
-          (has(m.manager) && m.manager == 'tagnudge') || m in variables.owners[0])
-      message: tagnudge may only server-side apply as field manager tagnudge, and may not change who owns other fields
+        size(variables.own) <= 1 &&
+        variables.own.all(m,
+          dyn(m).all(k, k in ['manager', 'operation', 'apiVersion', 'fieldsType', 'fieldsV1', 'time']) &&
+          m.operation == 'Apply' &&
+          m.apiVersion == 'helm.toolkit.fluxcd.io/v2' &&
+          m.fieldsType == 'FieldsV1' &&
+          has(m.fieldsV1) && m.fieldsV1 == {'f:spec': {'f:postRenderers': {}}}) &&
+        variables.others[0].all(m, m in variables.others[1]) &&
+        variables.others[1].all(m, m in variables.others[0])
+      message: managedFields may only gain tagnudge's own server-side apply entry, and other managers' entries may not change
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

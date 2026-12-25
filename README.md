@@ -57,10 +57,15 @@ only, so change it along with the ServiceAccount or `--helmrelease-version`.
 What a stolen token can still do: roll the pods of opted-in releases as often as
 it likes (each one a Helm upgrade, hooks included), hold back their nudges by
 writing a stale hash or leaving out a workload, and read every pod and
-HelmRelease spec, inline values included. It cannot change `managedFields`
-beyond what its own apply records. That matters because server-side apply
-deletes a field when its recorded owner stops sending it, so a forged entry
-could make someone else's next apply delete `spec.values`.
+HelmRelease spec, inline values included.
+
+It cannot forge `managedFields`. Server-side apply deletes a field when its
+recorded owner stops sending it, so a forged entry could make someone else's
+next apply delete `spec.values`, or make every later nudge conflict. Other
+managers' entries must stay as they are, and tagnudge gets only the entry its
+own apply records. Three small edits remain possible. It can drop its own entry
+or change that entry's time (the tests check that the next nudge still works),
+and it can round an integer above 2^53 in `values` to the nearest float.
 
 ### Helm remediation
 
@@ -83,6 +88,42 @@ kubectl -n NAMESPACE patch helmrelease NAME --type=json \
 ```
 
 The pods roll once, when the pod-template annotation goes.
+
+### Troubleshooting
+
+**Every nudge of one release fails with `result="error"`, and the log says
+"managedFields may only gain tagnudge's own server-side apply entry".** The
+release probably has no `managedFields` at all. The API server then adds an
+entry named `before-first-apply` for everything already in the release, and the
+admission policy does not let tagnudge add that. List such releases with:
+
+```
+kubectl get hr -A -o json --show-managed-fields \
+  | jq -r '.items[] | select(.metadata.managedFields | length == 0) | .metadata.namespace + "/" + .metadata.name'
+```
+
+One server-side apply by an admin fixes the release for good. Send it to the API
+directly, as below. It restates the opt-in annotation and changes nothing else:
+
+```
+NS=NAMESPACE HR=NAME
+kubectl proxy --port=8901 & sleep 1
+curl -sS -X PATCH -H 'Content-Type: application/apply-patch+yaml' --data-binary @- \
+  "http://127.0.0.1:8901/apis/helm.toolkit.fluxcd.io/v2/namespaces/$NS/helmreleases/$HR?fieldManager=admin" <<EOF
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: $HR
+  namespace: $NS
+  annotations:
+    tagnudge.crackerjack.im/enabled: "true"
+EOF
+kill %1
+```
+
+**Do not use `kubectl apply --server-side` for this.** On a release that was made
+with plain `kubectl apply`, it deletes every field the new manifest leaves out.
+In a test, this short manifest deleted the whole `spec`.
 
 ### Registry credentials (required)
 
