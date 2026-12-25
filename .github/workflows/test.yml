@@ -13,7 +13,10 @@ jobs:
           go-version-file: go.mod
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
+      # In its own assignment, so that a failed download fails this step.
       - name: Download envtest binaries
-        run: echo "KUBEBUILDER_ASSETS=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.x -p path)" >> "$GITHUB_ENV"
-      # -tags envtest adds the tests that need a real API server.
-      - run: go test -race -tags envtest ./...
+        run: |
+          assets="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3 use 1.35.x -p path)"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+      # The API server suites fail here, rather than skip, without the binaries.
+      - run: go test -race ./...

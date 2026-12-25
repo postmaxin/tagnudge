@@ -1,4 +1,6 @@
 # Example manifests for the meky cluster. Not applied by this repo.
+# Apply admission-policy.yaml first: the patch right granted below is only
+# narrow because of it.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -23,6 +25,7 @@ rules:
     resources: ["pods"]
     verbs: ["list"]
   # Act: read HelmReleases (opt-in annotation) and server-side apply the patch.
+  # RBAC cannot limit patch to a field; admission-policy.yaml does.
   - apiGroups: ["helm.toolkit.fluxcd.io"]
     resources: ["helmreleases"]
     verbs: ["list", "patch"]
@@ -52,9 +55,6 @@ spec:
   template:
     metadata:
       labels: {app: tagnudge}
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
     spec:
       serviceAccountName: tagnudge
       securityContext:
@@ -67,6 +67,7 @@ spec:
         - name: tagnudge
           image: oci.crackerjack.net/tagnudge:meky
           # Start with --dry-run, check the logs and metrics, then remove it.
+          # Never remove it on a cluster without admission-policy.yaml.
           args: ["--dry-run"]
           env:
             # zot allows no anonymous reads; go-containerregistry's default
@@ -93,3 +94,34 @@ spec:
         - name: registry
           secret:
             secretName: tagnudge-registry
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tagnudge
+  namespace: tagnudge
+  labels: {app: tagnudge}
+spec:
+  selector: {app: tagnudge}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tagnudge
+  namespace: tagnudge
+  labels:
+    app: tagnudge
+    # Required on meky: its Prometheus only adopts ServiceMonitors that carry
+    # its Helm release label, and silently ignores the rest.
+    release: prometheus
+spec:
+  selector:
+    matchLabels: {app: tagnudge}
+  endpoints:
+    - port: http
+      interval: 60s
+      # tagnudge's own namespace label names the workload's or release's
+      # namespace. Without this it would be renamed to exported_namespace.
+      honorLabels: true

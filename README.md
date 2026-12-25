@@ -17,13 +17,13 @@ the digest behind a floating image tag moves.
   `spec.postRenderers[].kustomize.patches` entry that adds the pod-template
   annotation `tagnudge.crackerjack.im/digests: <hash>`. The hash is derived
   from the current digests, so re-asserting every sweep does not roll pods.
+  An SSA conflict means the release owns its own `postRenderers`; it is
+  reported, not forced.
 - **`imagePullPolicy: Always` is required** on every in-scope container. With
   `IfNotPresent` (the default for tags other than `latest`), a rolled pod on a
   node that has the old image keeps running it, and nothing retries. Such a
   release is left alone: the reason is logged each sweep and counted as
   `tagnudge_nudge_total{result="skipped_pull_policy"}`.
-  An SSA conflict means the release owns its own `postRenderers`; it is
-  reported, not forced.
 
 Design: `docs/superpowers/specs/2026-11-13-meky-ci-design.md` in
 postmaxin/network.
@@ -40,8 +40,32 @@ tagnudge [--interval 5m] [--listen :8080] [--own-registry oci.crackerjack.net]
 Endpoints: `/metrics`, `/healthz`, `/readyz` (fails until a sweep has succeeded,
 and again if none has in 3 intervals). `--dry-run` sends server-side dry-run
 applies, so conflicts and validation errors show up without changing anything.
-Example manifests (RBAC, Deployment) are in `deploy/`. Releases opted in should
-carry no `postRenderers` of their own.
+Example manifests are in `deploy/`: `admission-policy.yaml` first, then
+`tagnudge.yaml` (RBAC, Deployment, Service, ServiceMonitor). Releases opted in
+should carry no `postRenderers` of their own.
+
+### Admission policy (required without `--dry-run`)
+
+RBAC cannot limit `patch` to a field, so tagnudge's ServiceAccount could rewrite
+any HelmRelease's chart or values, which amounts to cluster-admin.
+`deploy/admission-policy.yaml` is a ValidatingAdmissionPolicy (Kubernetes 1.30+)
+that lets that account write one thing: tagnudge's own patch list in
+`spec.postRenderers`, on a release that is already opted in. It applies to
+`system:serviceaccount:tagnudge:tagnudge` and to `helm.toolkit.fluxcd.io/v2`
+only, so change it along with the ServiceAccount or `--helmrelease-version`.
+
+What a stolen token can still do: roll the pods of opted-in releases as often as
+it likes (each one a Helm upgrade, hooks included), hold back their nudges by
+writing a stale hash or leaving out a workload, and read every pod and
+HelmRelease spec, inline values included.
+
+It cannot forge `managedFields`. Server-side apply deletes a field when its
+recorded owner stops sending it, so a forged entry could make someone else's
+next apply delete `spec.values`, or make every later nudge conflict. Other
+managers' entries must stay as they are, and tagnudge gets only the entry its
+own apply records. Three small edits remain possible. It can drop its own entry
+or change that entry's time (the tests check that the next nudge still works),
+and it can round an integer above 2^53 in `values` to the nearest float.
 
 ### Helm remediation
 
@@ -64,6 +88,55 @@ kubectl -n NAMESPACE patch helmrelease NAME --type=json \
 ```
 
 The pods roll once, when the pod-template annotation goes.
+
+### Troubleshooting
+
+**Every nudge of one release fails with `result="error"`, and the log says
+"managedFields may only gain tagnudge's own server-side apply entry".** The
+release probably has no `managedFields` at all. The API server then adds an
+entry named `before-first-apply` for everything already in the release, and the
+admission policy does not let tagnudge add that. List the opted-in releases in
+that state with:
+
+```
+kubectl get hr -A -o json --show-managed-fields \
+  | jq -r '.items[] | select((.metadata.managedFields | length == 0)
+      and .metadata.annotations["tagnudge.crackerjack.im/enabled"] == "true")
+      | .metadata.namespace + "/" + .metadata.name'
+```
+
+One server-side apply by an admin fixes the release for good. Send it to the API
+directly, as below. On a release that is already opted in, it restates the
+opt-in annotation and changes nothing else. Use it only on those: on any other
+release it sets the annotation, which opts the release in, and with a mistyped
+name it would create a new, empty HelmRelease. The first line stops in both
+cases:
+
+```
+NS=NAMESPACE HR=NAME
+[ "$(kubectl -n "$NS" get hr "$HR" -o jsonpath='{.metadata.annotations.tagnudge\.crackerjack\.im/enabled}')" = true ] || { echo "not an opted-in release"; exit 1; }
+kubectl proxy --port=8901 & sleep 1
+curl -sS -X PATCH -H 'Content-Type: application/apply-patch+yaml' --data-binary @- \
+  "http://127.0.0.1:8901/apis/helm.toolkit.fluxcd.io/v2/namespaces/$NS/helmreleases/$HR?fieldManager=admin" <<EOF
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: $HR
+  namespace: $NS
+  annotations:
+    tagnudge.crackerjack.im/enabled: "true"
+EOF
+kill %1
+```
+
+**Do not use `kubectl apply --server-side` for this.** On a release that was made
+with plain `kubectl apply`, it deletes every field the new manifest leaves out.
+In a test, this short manifest deleted the whole `spec`.
+
+After this apply the `admin` manager co-owns the opt-in annotation. Plain
+`kubectl apply` (what meky uses) still removes it when it leaves the manifest; a
+server-side apply by another manager would not, so opt out by deleting the
+annotation by hand there.
 
 ### Registry credentials (required)
 
@@ -120,3 +193,18 @@ changed only attestations (same image configs) is not outdated. The answer is
 kept in memory, so after a restart such a workload can show as outdated again
 if the registry has already garbage collected the older manifest. The first sweep after opting a release in rolls its pods once, since
 the annotation did not exist before.
+
+## Testing
+
+`go test ./...` runs everything. Two suites, in `deploy/` (the admission policy)
+and `internal/nudge/`, need a real API server and find it through
+`KUBEBUILDER_ASSETS`. Without that variable they are skipped, or fail if `CI` is
+set. Kubernetes 1.35 matches meky:
+
+```
+export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3 use 1.35.x -p path)"
+go test ./...
+```
+
+Both use the HelmRelease CRD in `internal/apitest/testdata/`, the one that meky's
+flux2 chart (2.19.1) installs.

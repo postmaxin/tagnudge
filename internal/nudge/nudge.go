@@ -21,7 +21,8 @@ import (
 	"github.com/postmaxin/tagnudge/internal/policy"
 )
 
-// FieldManager is the server-side apply field manager.
+// FieldManager is the server-side apply field manager. deploy/admission-policy.yaml
+// names it too.
 const FieldManager = "tagnudge"
 
 // PodAnnotation is the pod-template annotation that carries the digests.
@@ -183,6 +184,8 @@ func ApplyBody(gvr schema.GroupVersionResource, plan policy.Plan) ([]byte, error
 }
 
 // podTemplatePatch is a strategic merge patch adding the digests annotation.
+// deploy/admission-policy.yaml admits exactly this string and nothing else, so
+// the two must change together.
 func podTemplatePatch(w policy.WorkloadNudge) (string, error) {
 	if strings.ContainsAny(w.Name, "\n\"") || w.Name == "" {
 		return "", fmt.Errorf("unsupported workload name %q", w.Name)
