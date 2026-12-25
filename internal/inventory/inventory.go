@@ -4,9 +4,11 @@ package inventory
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -32,9 +34,10 @@ type Workload struct {
 	Images []string
 	// Release is the owning HelmRelease, nil for workloads not installed by one.
 	Release *ReleaseRef
-	// Running maps image (as written) to the digest the workload's pods
-	// report running ("sha256:..."). Images with no running pod are absent.
-	Running map[string]string
+	// Running maps image (as written) to the distinct digests the workload's
+	// pods report running ("sha256:..."), sorted. Images with no running pod
+	// are absent.
+	Running map[string][]string
 }
 
 // ID is "namespace/Kind/name".
@@ -50,8 +53,12 @@ type Kube struct{ Client kubernetes.Interface }
 
 // List implements Lister. It reads all namespaces.
 func (k *Kube) List(ctx context.Context) ([]Workload, error) {
+	pods, err := k.podsByOwner(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list pods: %w", err)
+	}
 	var out []Workload
-	add := func(kind string, obj metav1.ObjectMeta, sel *metav1.LabelSelector, tpl corev1.PodSpec) error {
+	add := func(kind string, obj metav1.ObjectMeta, tpl corev1.PodSpec) {
 		w := Workload{
 			Namespace: obj.Namespace, Kind: kind, Name: obj.Name,
 			Images: images(tpl),
@@ -59,13 +66,8 @@ func (k *Kube) List(ctx context.Context) ([]Workload, error) {
 		if n, ns := obj.Labels[HelmNameLabel], obj.Labels[HelmNamespaceLabel]; n != "" && ns != "" {
 			w.Release = &ReleaseRef{Namespace: ns, Name: n}
 		}
-		running, err := k.running(ctx, obj.Namespace, sel, tpl)
-		if err != nil {
-			return fmt.Errorf("%s/%s/%s pods: %w", obj.Namespace, kind, obj.Name, err)
-		}
-		w.Running = running
+		w.Running = running(pods[owner{obj.Namespace, kind, obj.Name}], tpl)
 		out = append(out, w)
-		return nil
 	}
 
 	deps, err := k.Client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
@@ -73,27 +75,21 @@ func (k *Kube) List(ctx context.Context) ([]Workload, error) {
 		return nil, fmt.Errorf("list deployments: %w", err)
 	}
 	for _, d := range deps.Items {
-		if err := add("Deployment", d.ObjectMeta, d.Spec.Selector, d.Spec.Template.Spec); err != nil {
-			return nil, err
-		}
+		add("Deployment", d.ObjectMeta, d.Spec.Template.Spec)
 	}
 	sts, err := k.Client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list statefulsets: %w", err)
 	}
 	for _, s := range sts.Items {
-		if err := add("StatefulSet", s.ObjectMeta, s.Spec.Selector, s.Spec.Template.Spec); err != nil {
-			return nil, err
-		}
+		add("StatefulSet", s.ObjectMeta, s.Spec.Template.Spec)
 	}
 	dss, err := k.Client.AppsV1().DaemonSets(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list daemonsets: %w", err)
 	}
 	for _, d := range dss.Items {
-		if err := add("DaemonSet", d.ObjectMeta, d.Spec.Selector, d.Spec.Template.Spec); err != nil {
-			return nil, err
-		}
+		add("DaemonSet", d.ObjectMeta, d.Spec.Template.Spec)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID() < out[j].ID() })
 	return out, nil
@@ -114,31 +110,59 @@ func images(spec corev1.PodSpec) []string {
 	return out
 }
 
-// running collects, per image as written in the template, the digest the
-// workload's pods report. Pods are matched by the workload's selector. If the
-// pods disagree (mid-rollout) the first digest in pod-name order is used,
-// which is stable between sweeps.
-func (k *Kube) running(ctx context.Context, ns string, sel *metav1.LabelSelector, tpl corev1.PodSpec) (map[string]string, error) {
-	out := map[string]string{}
-	if sel == nil {
-		return out, nil
+// owner identifies a workload as the owner of pods.
+type owner struct{ namespace, kind, name string }
+
+// ownerOf returns the workload that controls p. A Deployment's pods are
+// controlled by a ReplicaSet named <deployment>-<pod-template-hash>, so the
+// Deployment's name follows from the pod alone, without listing ReplicaSets.
+func ownerOf(p corev1.Pod) (owner, bool) {
+	ref := metav1.GetControllerOfNoCopy(&p)
+	if ref == nil || ref.APIVersion != "apps/v1" {
+		return owner{}, false
 	}
-	selector, err := metav1.LabelSelectorAsSelector(sel)
+	switch ref.Kind {
+	case "StatefulSet", "DaemonSet":
+		return owner{p.Namespace, ref.Kind, ref.Name}, true
+	case "ReplicaSet":
+		hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+		name, ok := strings.CutSuffix(ref.Name, "-"+hash)
+		if hash == "" || !ok {
+			return owner{}, false // a bare ReplicaSet
+		}
+		return owner{p.Namespace, "Deployment", name}, true
+	}
+	return owner{}, false
+}
+
+// podsByOwner lists every pod once and groups them by controlling workload,
+// each group in pod-name order.
+func (k *Kube) podsByOwner(ctx context.Context) (map[owner][]corev1.Pod, error) {
+	pods, err := k.Client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
-	pods, err := k.Client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
-	if err != nil {
-		return nil, err
+	sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
+	out := map[owner][]corev1.Pod{}
+	for _, p := range pods.Items {
+		if o, ok := ownerOf(p); ok {
+			out[o] = append(out[o], p)
+		}
 	}
+	return out, nil
+}
+
+// running collects, per image as written in the template, every distinct digest
+// the workload's pods report, so one current replica cannot hide a stale one.
+func running(pods []corev1.Pod, tpl corev1.PodSpec) map[string][]string {
+	out := map[string][]string{}
 	want := map[string]string{} // container name -> image from the template
 	for _, cs := range [][]corev1.Container{tpl.InitContainers, tpl.Containers} {
 		for _, c := range cs {
 			want[c.Name] = c.Image
 		}
 	}
-	sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
-	for _, p := range pods.Items {
+	for _, p := range pods {
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue // terminal pods keep stale digests until garbage collected
 		}
@@ -155,15 +179,15 @@ func (k *Kube) running(ctx context.Context, ns string, sel *metav1.LabelSelector
 			if !ok || declared[st.Name] != img {
 				continue
 			}
-			if _, done := out[img]; done {
-				continue
-			}
-			if d := digestOf(st.ImageID); d != "" {
-				out[img] = d
+			if d := digestOf(st.ImageID); d != "" && !slices.Contains(out[img], d) {
+				out[img] = append(out[img], d)
 			}
 		}
 	}
-	return out, nil
+	for _, digests := range out {
+		slices.Sort(digests)
+	}
+	return out
 }
 
 // digestOf extracts "sha256:..." from an imageID such as

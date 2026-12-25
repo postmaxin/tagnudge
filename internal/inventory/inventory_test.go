@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -40,7 +41,7 @@ func TestList(t *testing.T) {
 	}
 	pod := func(name, api string) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "findster", Name: name, Labels: map[string]string{"app": "api"}},
+			ObjectMeta: deploymentPod("findster", "api", name),
 			Spec: corev1.PodSpec{
 				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
 				Containers: []corev1.Container{
@@ -58,7 +59,7 @@ func TestList(t *testing.T) {
 		}
 	}
 	other := pod("other", "x@sha256:zz")
-	other.Labels = map[string]string{"app": "other"}
+	other.ObjectMeta = deploymentPod("findster", "api-worker", "other")
 	cs := fake.NewSimpleClientset(dep, sts, ds,
 		pod("api-1", "oci.crackerjack.net/findster/api@sha256:aa"),
 		pod("api-2", "oci.crackerjack.net/findster/api@sha256:cc"),
@@ -82,17 +83,17 @@ func TestList(t *testing.T) {
 	if want := []string{"busybox", "oci.crackerjack.net/findster/api:meky"}; len(api.Images) != 2 || api.Images[0] != want[0] || api.Images[1] != want[1] {
 		t.Errorf("images = %v (init and container duplicates must collapse)", api.Images)
 	}
-	if d := api.Running["oci.crackerjack.net/findster/api:meky"]; d != "sha256:aa" {
-		t.Errorf("running = %q, want first pod by name (sha256:aa)", d)
+	if d := api.Running["oci.crackerjack.net/findster/api:meky"]; !slices.Equal(d, []string{"sha256:aa", "sha256:cc"}) {
+		t.Errorf("running = %v, want both replicas' digests", d)
 	}
-	if d := api.Running["busybox"]; d != "sha256:bb" {
-		t.Errorf("busybox running = %q", d)
+	if d := api.Running["busybox"]; !slices.Equal(d, []string{"sha256:bb"}) {
+		t.Errorf("busybox running = %v", d)
 	}
 	if got[0].Release != nil {
 		t.Errorf("sts has no release, got %v", got[0].Release)
 	}
 	if len(got[0].Running) != 0 {
-		t.Errorf("nil selector must yield no running digests: %v", got[0].Running)
+		t.Errorf("a workload without pods must have no running digests: %v", got[0].Running)
 	}
 }
 
@@ -118,7 +119,7 @@ func TestRunningIgnoresTerminalAndStalePods(t *testing.T) {
 	}
 	pod := func(name, image, id string, phase corev1.PodPhase) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: "n", Name: name, Labels: map[string]string{"app": "api"}},
+			ObjectMeta: deploymentPod("n", "api", name),
 			Spec:       podSpec(corev1.Container{Name: "api", Image: image}),
 			Status: corev1.PodStatus{Phase: phase,
 				ContainerStatuses: []corev1.ContainerStatus{{Name: "api", ImageID: id}}},
@@ -132,7 +133,54 @@ func TestRunningIgnoresTerminalAndStalePods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := got[0].Running["reg/api:new"]; d != "sha256:current" {
-		t.Errorf("running = %q, want sha256:current", d)
+	if d := got[0].Running["reg/api:new"]; !slices.Equal(d, []string{"sha256:current"}) {
+		t.Errorf("running = %v, want sha256:current", d)
+	}
+}
+
+// deploymentPod is the metadata the Deployment controller gives a pod.
+func deploymentPod(ns, deployment, name string) metav1.ObjectMeta {
+	return ownedPod(ns, name, "ReplicaSet", deployment+"-5f7d9", map[string]string{
+		"app": "api", appsv1.DefaultDeploymentUniqueLabelKey: "5f7d9",
+	})
+}
+
+func ownedPod(ns, name, kind, ownerName string, labels map[string]string) metav1.ObjectMeta {
+	controller := true
+	return metav1.ObjectMeta{Namespace: ns, Name: name, Labels: labels, OwnerReferences: []metav1.OwnerReference{
+		{APIVersion: "apps/v1", Kind: kind, Name: ownerName, Controller: &controller},
+	}}
+}
+
+// Overlapping selectors must not let one workload borrow another's digest.
+func TestRunningFollowsOwnerReferencesNotSelectors(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
+	tpl := corev1.PodTemplateSpec{Spec: podSpec(corev1.Container{Name: "api", Image: "reg/api:meky"})}
+	meta := metav1.ObjectMeta{Namespace: "n", Name: "api"}
+	pod := func(om metav1.ObjectMeta, id string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: om, Spec: tpl.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "api", ImageID: id}}}}
+	}
+	app := map[string]string{"app": "api"}
+	cs := fake.NewSimpleClientset(
+		&appsv1.Deployment{ObjectMeta: meta, Spec: appsv1.DeploymentSpec{Selector: sel, Template: tpl}},
+		&appsv1.StatefulSet{ObjectMeta: meta, Spec: appsv1.StatefulSetSpec{Selector: sel, Template: tpl}},
+		&appsv1.DaemonSet{ObjectMeta: meta, Spec: appsv1.DaemonSetSpec{Selector: sel, Template: tpl}},
+		// Sorts first and matches every selector, but nothing here owns it.
+		pod(metav1.ObjectMeta{Namespace: "n", Name: "a-bare", Labels: app}, "r@sha256:bare"),
+		pod(ownedPod("n", "b-rs", "ReplicaSet", "api", app), "r@sha256:barers"),
+		pod(deploymentPod("n", "api", "c-dep"), "r@sha256:dep"),
+		pod(ownedPod("n", "d-sts", "StatefulSet", "api", app), "r@sha256:sts"),
+		pod(ownedPod("n", "e-ds", "DaemonSet", "api", app), "r@sha256:ds"),
+	)
+	got, err := (&Kube{Client: cs}).List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range got {
+		want := map[string]string{"Deployment": "sha256:dep", "StatefulSet": "sha256:sts", "DaemonSet": "sha256:ds"}[w.Kind]
+		if d := w.Running["reg/api:meky"]; !slices.Equal(d, []string{want}) {
+			t.Errorf("%s running = %q, want %q", w.ID(), d, want)
+		}
 	}
 }

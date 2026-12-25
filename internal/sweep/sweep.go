@@ -4,6 +4,7 @@ package sweep
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,9 +21,12 @@ type ImageStatus struct {
 	Ref   imageref.Ref
 	// Digest is what the tag points at now. Empty if it could not be resolved.
 	Digest string
-	// Running is the digest the workload's pods report; empty if unknown.
-	Running string
-	// Outdated is true when both digests are known and differ.
+	// Running is the distinct digests the workload's pods report; empty if
+	// unknown.
+	Running []string
+	// Outdated is true when any running digest differs from Digest in
+	// content: a resolver that can compare them may find the images are the
+	// same.
 	Outdated bool
 	// Since is when this sweeper first saw the tag at Digest. A tag first seen
 	// at startup reports the startup time, so it undercounts after a restart.
@@ -57,7 +61,13 @@ type Sweeper struct {
 	Now            func() time.Time
 
 	seen map[string]seenDigest
+	// same remembers answers of registry.Comparer. The registry may garbage
+	// collect the older manifest later, so an answer is kept while the tag is.
+	same map[comparison]bool
 }
+
+// comparison asks whether what runs has the same content as the tag now.
+type comparison struct{ key, running, digest string }
 
 type seenDigest struct {
 	digest string
@@ -167,11 +177,83 @@ func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 		if d, ok := snap.Resolved[it.ref.Key()]; ok {
 			st.Digest = d
 			st.Since = s.seen[it.ref.Key()].since
-			st.Outdated = st.Running != "" && st.Running != d
+			st.Outdated = slices.ContainsFunc(st.Running, func(r string) bool { return r != d })
 		} else {
 			st.Err = snap.Failed[it.ref.Key()]
 		}
 		snap.Statuses = append(snap.Statuses, st)
 	}
+	s.compare(ctx, &snap, live, workers, timeout)
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 	return snap, nil
+}
+
+// compare clears Outdated where the running manifest and the tag's manifest
+// hold the same images (a push that only changed attestations). Anything it
+// cannot establish stays outdated. All lookups share one timeout, so they
+// cannot use up the whole pass.
+func (s *Sweeper) compare(ctx context.Context, snap *Snapshot, live map[string]bool, workers int, timeout time.Duration) {
+	c, ok := s.Resolver.(registry.Comparer)
+	if !ok {
+		return
+	}
+	if s.same == nil {
+		s.same = map[comparison]bool{}
+	}
+	for q := range s.same {
+		if !live[q.key] {
+			delete(s.same, q)
+		}
+	}
+	todo := map[comparison]bool{}
+	for _, st := range snap.Statuses {
+		if !st.Outdated {
+			continue
+		}
+		for _, q := range comparisons(st) {
+			if _, done := s.same[q]; !done {
+				todo[q] = true
+			}
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, workers)
+	for q := range todo {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			same, err := c.SameContent(cctx, q.key, q.running, q.digest)
+			if err != nil {
+				return // asked again next sweep
+			}
+			mu.Lock()
+			s.same[q] = same
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	for i := range snap.Statuses {
+		st := &snap.Statuses[i]
+		if st.Outdated {
+			st.Outdated = slices.ContainsFunc(comparisons(*st), func(q comparison) bool { return !s.same[q] })
+		}
+	}
+}
+
+// comparisons lists the running digests of st that are not the tag's digest.
+func comparisons(st ImageStatus) []comparison {
+	var out []comparison
+	for _, r := range st.Running {
+		if r != st.Digest {
+			out = append(out, comparison{st.Ref.Key(), r, st.Digest})
+		}
+	}
+	return out
 }
