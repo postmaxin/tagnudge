@@ -56,8 +56,11 @@ func startCluster(t *testing.T) *cluster {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &cluster{t: t, client: &Client{Dynamic: dyn}, kubectl: func(args ...string) {
-		t.Helper()
+	c := &cluster{t: t, client: &Client{Dynamic: dyn}}
+	// c.t is the running subtest's: FailNow on the parent from a subtest would
+	// stop the remaining scenarios.
+	c.kubectl = func(args ...string) {
+		c.t.Helper()
 		if _, stderr, err := kc.Run(args...); err != nil {
 			msg := ""
 			if stderr != nil {
@@ -65,9 +68,10 @@ func startCluster(t *testing.T) *cluster {
 				_, _ = fmt.Fprint(b, stderr)
 				msg = b.String()
 			}
-			t.Fatalf("kubectl %v: %v: %s", args, err, msg)
+			c.t.Fatalf("kubectl %v: %v: %s", args, err, msg)
 		}
-	}}
+	}
+	return c
 }
 
 // apply is a client-side kubectl apply, as kubesubst apply does it.
