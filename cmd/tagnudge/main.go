@@ -36,6 +36,8 @@ func main() {
 		listen      = flag.String("listen", ":8080", "address for /metrics, /healthz and /readyz")
 		ownRegistry = flag.String("own-registry", "oci.crackerjack.net", "registry whose tags are followed in opted-in releases")
 		insecure    = flag.String("insecure-registries", "", "comma-separated registry hosts to contact over plain HTTP")
+		mirror      = flag.String("mirror", "oci.crackerjack.net", "registry serving upstream registries as <mirror>/<upstream-host>/<path>; empty disables")
+		mirrored    = flag.String("mirrored-registries", "docker.io,ghcr.io,quay.io,registry.k8s.io,nvcr.io", "upstream registry hosts looked up through --mirror")
 		hrVersion   = flag.String("helmrelease-version", "v2", "HelmRelease API version in helm.toolkit.fluxcd.io")
 		dryRun      = flag.Bool("dry-run", false, "server-side dry-run the nudges instead of applying them")
 		kubeconfig  = flag.String("kubeconfig", "", "kubeconfig path; empty means in-cluster")
@@ -69,19 +71,13 @@ func main() {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	hosts := map[string]bool{}
-	for _, h := range strings.Split(*insecure, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			hosts[h] = true
-		}
-	}
 	gvr := nudge.HelmReleaseGVR
 	gvr.Version = *hrVersion
 
 	ctrl := &controller.Controller{
 		Sweeper: &sweep.Sweeper{
 			Lister:         &inventory.Kube{Client: kube},
-			Resolver:       &registry.Remote{Insecure: hosts},
+			Resolver:       &registry.Remote{Insecure: hostSet(*insecure), Mirror: *mirror, Mirrored: hostSet(*mirrored)},
 			ResolveTimeout: *resolveTO,
 		},
 		Metrics:     metrics.New(reg),
@@ -140,6 +136,17 @@ loop:
 		os.Exit(1) // let the supervisor restart us
 	default:
 	}
+}
+
+// hostSet splits a comma-separated list of registry hosts.
+func hostSet(list string) map[string]bool {
+	hosts := map[string]bool{}
+	for _, h := range strings.Split(list, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts[h] = true
+		}
+	}
+	return hosts
 }
 
 func restConfig(kubeconfig string) (*rest.Config, error) {

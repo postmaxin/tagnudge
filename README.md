@@ -4,7 +4,8 @@ A small controller for the meky k3s cluster. It redeploys Helm releases when
 the digest behind a floating image tag moves.
 
 - **Sweeps everything.** It lists the images of every Deployment, StatefulSet
-  and DaemonSet, resolves each tag's digest with a manifest HEAD, and reports
+  and DaemonSet, resolves each tag's digest with a manifest HEAD (upstream
+  tags through zot, see below), and reports
   staleness as Prometheus metrics. Images pinned by digest are skipped.
 - **Acts narrowly.** Only HelmReleases annotated
   `tagnudge.crackerjack.im/enabled: "true"` are nudged, and only for images
@@ -27,6 +28,7 @@ postmaxin/network.
 ```
 tagnudge [--interval 5m] [--listen :8080] [--own-registry oci.crackerjack.net]
          [--insecure-registries host,...] [--helmrelease-version v2] [--resolve-timeout 30s]
+         [--mirror oci.crackerjack.net] [--mirrored-registries host,...]
          [--dry-run] [--kubeconfig path]
 ```
 
@@ -52,11 +54,23 @@ kubectl -n oci get secret zot-machine-accounts -o jsonpath='{.data.cluster-passw
   | kubectl -n tagnudge create secret generic tagnudge-registry --from-file=config.json=/dev/stdin
 ```
 
+### Upstream tags go through zot
+
+Nodes pull upstream images through zot's on-demand sync, so tagnudge asks zot
+too: `X/repo:tag` is looked up as `oci.crackerjack.net/X/repo:tag` for the
+hosts in `--mirrored-registries` (default `docker.io`, `ghcr.io`, `quay.io`,
+`registry.k8s.io`, `nvcr.io`; keep it in step with zot's sync list). The HEAD
+makes zot recheck the upstream (at most every `manifestCheckInterval`, 5m) and
+copy a moved image before answering, so expect zot to hold the newest image of
+every floating tag in the cluster. There is no fallback to the upstream: if zot
+cannot answer, the tag counts as unresolved and releases that depend on it are
+skipped. Registries zot does not mirror are contacted directly.
+
 Credentials go over HTTPS: go-containerregistry picks plain HTTP only for
 registry names that are an RFC1918 address literal, `localhost` or `*.local`,
 so `oci.crackerjack.net/...` uses TLS (through Traefik). Do not put
-`oci.crackerjack.net` in `--insecure-registries`. Upstream registries (docker.io,
-ghcr.io) are contacted anonymously. Each tag lookup has its own timeout
+`oci.crackerjack.net` in `--insecure-registries`. Registries that are
+not mirrored are contacted anonymously. Each tag lookup has its own timeout
 (`--resolve-timeout`, default 30s), so a hung upstream registry fails only
 that tag, and releases that depend on it are skipped for that sweep.
 
