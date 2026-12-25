@@ -43,6 +43,28 @@ applies, so conflicts and validation errors show up without changing anything.
 Example manifests (RBAC, Deployment) are in `deploy/`. Releases opted in should
 carry no `postRenderers` of their own.
 
+### Helm remediation
+
+tagnudge upgrades a release whenever its tag moves, including to a broken
+image. With `spec.upgrade.remediation.retries` set, helm-controller may repeat
+the failing upgrade and roll the pods each time; with `-1` there is no limit.
+Keep `retries` small (or unset) on opted-in releases. This has not been tried
+against a real helm-controller.
+
+### Opting out
+
+Removing `tagnudge.crackerjack.im/enabled` only stops further nudges. The
+`postRenderers` entry and its hash stay on the release, and re-applying a
+manifest without `postRenderers` keeps them. To remove them, after removing the
+annotation (and only if the release has no `postRenderers` of its own):
+
+```
+kubectl -n NAMESPACE patch helmrelease NAME --type=json \
+  -p='[{"op":"remove","path":"/spec/postRenderers"}]'
+```
+
+The pods roll once, when the pod-template annotation goes.
+
 ### Registry credentials (required)
 
 zot allows no anonymous reads, so without credentials every HEAD to
