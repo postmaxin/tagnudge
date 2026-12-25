@@ -1,0 +1,117 @@
+# Narrows what tagnudge's ServiceAccount may do to a HelmRelease (#7).
+#
+# WHY. RBAC cannot scope `patch` to a field. Without this policy, tagnudge's
+# token can rewrite any HelmRelease's chart, values or postRenderers, and
+# helm-controller then deploys the result with cluster-admin-like rights.
+#
+# WHAT. For that ServiceAccount only, the single permitted write to
+# helmreleases is: on a release that is already opted in, set
+# spec.postRenderers to exactly the list that internal/nudge builds. Each patch
+# must be byte for byte this one line, with only KIND, NAME and HASH varying:
+#
+#   {"apiVersion":"apps/v1","kind":"KIND","metadata":{"name":"NAME"},"spec":{"template":{"metadata":{"annotations":{"tagnudge.crackerjack.im/digests":"HASH"}}}}}
+#
+# It compares strings instead of parsing the patch, because CEL cannot parse
+# YAML and any near miss (second document, extra field, JSON6902 list) must be
+# denied. If internal/nudge changes its output, change this file with it;
+# deploy/policy_test.go fails when they differ.
+#
+# Apply this file BEFORE tagnudge.yaml, which grants the patch right. The
+# username below is the namespace and name of the ServiceAccount there: under any
+# other name the policy matches nothing and restricts nothing.
+#
+# failurePolicy is Fail, and an expression that errors also denies. The policy
+# runs inside the API server, so there is no webhook to be down, and the match
+# condition keeps every other client out of it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tagnudge-nudge-only
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      # Every version, verb and subresource, so that a wider RBAC grant made by
+      # mistake later still cannot be used for anything but the nudge.
+      - apiGroups: ["helm.toolkit.fluxcd.io"]
+        apiVersions: ["*"]
+        operations: ["*"]
+        resources: ["helmreleases", "helmreleases/*"]
+  matchConditions:
+    - name: tagnudge-serviceaccount
+      expression: request.userInfo.username == 'system:serviceaccount:tagnudge:tagnudge'
+  variables:
+    # The new and the old list, each reduced to "is it exactly a tagnudge list?".
+    # [prefix].all(h, ...) only binds a name; CEL here has no let.
+    - name: canonical
+      expression: >-
+        [object, oldObject].map(o, has(o.spec.postRenderers) ? o.spec.postRenderers : []).map(prs,
+          size(prs) == 1 &&
+          dyn(prs[0]).all(k, k == 'kustomize') && has(prs[0].kustomize) &&
+          dyn(prs[0].kustomize).all(k, k == 'patches') && has(prs[0].kustomize.patches) &&
+          size(prs[0].kustomize.patches) > 0 &&
+          prs[0].kustomize.patches.all(p,
+            dyn(p).all(k, k in ['patch', 'target']) && has(p.patch) && has(p.target) &&
+            dyn(p.target).all(k, k in ['kind', 'name']) && has(p.target.kind) && has(p.target.name) &&
+            p.target.kind in ['Deployment', 'StatefulSet', 'DaemonSet'] &&
+            p.target.name.matches(r'^([-a-z0-9]|\\[.])+$') &&
+            ['{"apiVersion":"apps/v1","kind":"' + p.target.kind +
+             '","metadata":{"name":"' + p.target.name.replace('\\.', '.') +
+             '"},"spec":{"template":{"metadata":{"annotations":{"tagnudge.crackerjack.im/digests":"'
+            ].all(h, p.patch.startsWith(h) &&
+              p.patch.substring(size(h)).matches(r'^[0-9a-f]{16}"[}]{5}$'))
+          )
+        )
+  validations:
+    - expression: request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '')
+      message: tagnudge may only update existing HelmReleases, not create, delete or touch subresources
+      reason: Forbidden
+    # Going through another served version could silently prune fields that only
+    # v2 knows, from both object and oldObject, so the checks below would not see it.
+    - expression: request.resource.version == 'v2' && request.requestResource.version == 'v2'
+      message: tagnudge may only use helm.toolkit.fluxcd.io/v2
+      reason: Forbidden
+    - expression: >-
+        has(oldObject.metadata.annotations) &&
+        'tagnudge.crackerjack.im/enabled' in oldObject.metadata.annotations &&
+        oldObject.metadata.annotations['tagnudge.crackerjack.im/enabled'] == 'true'
+      message: "the HelmRelease is not opted in (annotation tagnudge.crackerjack.im/enabled: \"true\")"
+      reason: Forbidden
+    # Annotations, labels, finalizers and ownerReferences included. The three
+    # exceptions are bookkeeping that the API server changes on every write.
+    - expression: >-
+        dyn(object.metadata).all(k, k in ['managedFields', 'generation', 'resourceVersion'] ||
+          (k in dyn(oldObject.metadata) && dyn(object.metadata)[k] == dyn(oldObject.metadata)[k])) &&
+        dyn(oldObject.metadata).all(k, k in ['managedFields', 'generation', 'resourceVersion'] ||
+          k in dyn(object.metadata))
+      message: tagnudge may not change HelmRelease metadata
+      reason: Forbidden
+    - expression: >-
+        dyn(object.spec).all(k, k == 'postRenderers' ||
+          (k in dyn(oldObject.spec) && dyn(object.spec)[k] == dyn(oldObject.spec)[k])) &&
+        dyn(oldObject.spec).all(k, k == 'postRenderers' || k in dyn(object.spec))
+      message: tagnudge may not change any spec field except postRenderers
+      reason: Forbidden
+    - expression: >-
+        dyn(object).all(k, k in ['metadata', 'spec'] ||
+          (k in dyn(oldObject) && dyn(object)[k] == dyn(oldObject)[k])) &&
+        dyn(oldObject).all(k, k in dyn(object))
+      message: tagnudge may not change anything outside spec.postRenderers
+      reason: Forbidden
+    - expression: variables.canonical[0]
+      message: spec.postRenderers must contain only tagnudge's own digests-annotation patches
+      reason: Forbidden
+    # Otherwise a forced write could drop a post-renderer that a person put there.
+    - expression: >-
+        !has(oldObject.spec.postRenderers) || size(oldObject.spec.postRenderers) == 0 ||
+        variables.canonical[1]
+      message: the HelmRelease has postRenderers that are not tagnudge's, and tagnudge may not replace them
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tagnudge-nudge-only
+spec:
+  policyName: tagnudge-nudge-only
+  validationActions: [Deny]

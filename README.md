@@ -40,8 +40,34 @@ tagnudge [--interval 5m] [--listen :8080] [--own-registry oci.crackerjack.net]
 Endpoints: `/metrics`, `/healthz`, `/readyz` (fails until a sweep has succeeded,
 and again if none has in 3 intervals). `--dry-run` sends server-side dry-run
 applies, so conflicts and validation errors show up without changing anything.
-Example manifests (RBAC, Deployment) are in `deploy/`. Releases opted in should
-carry no `postRenderers` of their own.
+Example manifests are in `deploy/`: `admission-policy.yaml` first, then
+`tagnudge.yaml` (RBAC, Deployment, Service, ServiceMonitor). Releases opted in
+should carry no `postRenderers` of their own.
+
+### Admission policy (required without `--dry-run`)
+
+RBAC cannot limit `patch` to a field, so tagnudge's ServiceAccount could rewrite
+any HelmRelease's chart or values, which amounts to cluster-admin.
+`deploy/admission-policy.yaml` is a ValidatingAdmissionPolicy (Kubernetes 1.30+)
+that lets that account write one thing: tagnudge's own patch list in
+`spec.postRenderers`, on a release that is already opted in. It applies to
+`system:serviceaccount:tagnudge:tagnudge` and to `helm.toolkit.fluxcd.io/v2`
+only, so change it along with the ServiceAccount or `--helmrelease-version`.
+
+What a stolen token can still do: roll the pods of opted-in releases as often as
+it likes (each one a Helm upgrade, hooks included), hold back their nudges by
+writing a stale hash, rewrite `managedFields` on them, and read every pod and
+HelmRelease spec, inline values included.
+
+### Testing
+
+`go test ./...` skips the admission policy suite unless `KUBEBUILDER_ASSETS`
+points at a kube-apiserver and etcd. CI always runs it. Locally:
+
+```
+export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3 use 1.35.x -p path)"
+go test ./deploy/
+```
 
 ### Helm remediation
 

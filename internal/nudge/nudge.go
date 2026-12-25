@@ -183,6 +183,8 @@ func ApplyBody(gvr schema.GroupVersionResource, plan policy.Plan) ([]byte, error
 }
 
 // podTemplatePatch is a strategic merge patch adding the digests annotation.
+// deploy/admission-policy.yaml admits exactly this string and nothing else, so
+// the two must change together.
 func podTemplatePatch(w policy.WorkloadNudge) (string, error) {
 	if strings.ContainsAny(w.Name, "\n\"") || w.Name == "" {
 		return "", fmt.Errorf("unsupported workload name %q", w.Name)
