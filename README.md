@@ -95,18 +95,26 @@ The pods roll once, when the pod-template annotation goes.
 "managedFields may only gain tagnudge's own server-side apply entry".** The
 release probably has no `managedFields` at all. The API server then adds an
 entry named `before-first-apply` for everything already in the release, and the
-admission policy does not let tagnudge add that. List such releases with:
+admission policy does not let tagnudge add that. List the opted-in releases in
+that state with:
 
 ```
 kubectl get hr -A -o json --show-managed-fields \
-  | jq -r '.items[] | select(.metadata.managedFields | length == 0) | .metadata.namespace + "/" + .metadata.name'
+  | jq -r '.items[] | select((.metadata.managedFields | length == 0)
+      and .metadata.annotations["tagnudge.crackerjack.im/enabled"] == "true")
+      | .metadata.namespace + "/" + .metadata.name'
 ```
 
 One server-side apply by an admin fixes the release for good. Send it to the API
-directly, as below. It restates the opt-in annotation and changes nothing else:
+directly, as below. On a release that is already opted in, it restates the
+opt-in annotation and changes nothing else. Use it only on those: on any other
+release it sets the annotation, which opts the release in, and with a mistyped
+name it would create a new, empty HelmRelease. The first line stops in both
+cases:
 
 ```
 NS=NAMESPACE HR=NAME
+[ "$(kubectl -n "$NS" get hr "$HR" -o jsonpath='{.metadata.annotations.tagnudge\.crackerjack\.im/enabled}')" = true ] || { echo "not an opted-in release"; exit 1; }
 kubectl proxy --port=8901 & sleep 1
 curl -sS -X PATCH -H 'Content-Type: application/apply-patch+yaml' --data-binary @- \
   "http://127.0.0.1:8901/apis/helm.toolkit.fluxcd.io/v2/namespaces/$NS/helmreleases/$HR?fieldManager=admin" <<EOF
@@ -124,6 +132,11 @@ kill %1
 **Do not use `kubectl apply --server-side` for this.** On a release that was made
 with plain `kubectl apply`, it deletes every field the new manifest leaves out.
 In a test, this short manifest deleted the whole `spec`.
+
+After this apply the `admin` manager co-owns the opt-in annotation. Plain
+`kubectl apply` (what meky uses) still removes it when it leaves the manifest; a
+server-side apply by another manager would not, so opt out by deleting the
+annotation by hand there.
 
 ### Registry credentials (required)
 
