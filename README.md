@@ -17,6 +17,11 @@ the digest behind a floating image tag moves.
   `spec.postRenderers[].kustomize.patches` entry that adds the pod-template
   annotation `tagnudge.crackerjack.im/digests: <hash>`. The hash is derived
   from the current digests, so re-asserting every sweep does not roll pods.
+- **`imagePullPolicy: Always` is required** on every in-scope container. With
+  `IfNotPresent` (the default for tags other than `latest`), a rolled pod on a
+  node that has the old image keeps running it, and nothing retries. Such a
+  release is left alone: the reason is logged each sweep and counted as
+  `tagnudge_nudge_total{result="skipped_pull_policy"}`.
   An SSA conflict means the release owns its own `postRenderers`; it is
   reported, not forced.
 
@@ -37,6 +42,28 @@ and again if none has in 3 intervals). `--dry-run` sends server-side dry-run
 applies, so conflicts and validation errors show up without changing anything.
 Example manifests (RBAC, Deployment) are in `deploy/`. Releases opted in should
 carry no `postRenderers` of their own.
+
+### Helm remediation
+
+tagnudge upgrades a release whenever its tag moves, including to a broken
+image. With `spec.upgrade.remediation.retries` set, helm-controller may repeat
+the failing upgrade and roll the pods each time; with `-1` there is no limit.
+Keep `retries` small (or unset) on opted-in releases. This has not been tried
+against a real helm-controller.
+
+### Opting out
+
+Removing `tagnudge.crackerjack.im/enabled` only stops further nudges. The
+`postRenderers` entry and its hash stay on the release, and re-applying a
+manifest without `postRenderers` keeps them. To remove them, after removing the
+annotation (and only if the release has no `postRenderers` of its own):
+
+```
+kubectl -n NAMESPACE patch helmrelease NAME --type=json \
+  -p='[{"op":"remove","path":"/spec/postRenderers"}]'
+```
+
+The pods roll once, when the pod-template annotation goes.
 
 ### Registry credentials (required)
 
@@ -79,7 +106,9 @@ through containerd's registry config with the `cluster` account. Other clusters
 need a pull secret for the tagnudge image itself.
 
 Metrics: `tagnudge_image_outdated`, `tagnudge_image_tag_digest_since_timestamp_seconds`,
-`tagnudge_image_resolve_failed`, `tagnudge_nudge_total{result}`,
+`tagnudge_image_resolve_failed`, `tagnudge_nudge_total{result}` (every pass,
+no-ops included), `tagnudge_nudge_changes_total` (applies that changed a hash,
+also logged as "tagnudge changed release"; never counted in `--dry-run`),
 `tagnudge_last_sweep_timestamp_seconds`, `tagnudge_sweep_failures_total`,
 `tagnudge_images_tracked`.
 

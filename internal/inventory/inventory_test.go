@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
 
@@ -182,5 +183,19 @@ func TestRunningFollowsOwnerReferencesNotSelectors(t *testing.T) {
 		if d := w.Running["reg/api:meky"]; !slices.Equal(d, []string{want}) {
 			t.Errorf("%s running = %q, want %q", w.ID(), d, want)
 		}
+	}
+}
+
+func TestNotAlwaysPulled(t *testing.T) {
+	got := notAlwaysPulled(corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "i", Image: "shared", ImagePullPolicy: corev1.PullIfNotPresent}},
+		Containers: []corev1.Container{
+			{Name: "a", Image: "shared", ImagePullPolicy: corev1.PullAlways},
+			{Name: "b", Image: "fresh", ImagePullPolicy: corev1.PullAlways},
+			{Name: "c", Image: "never", ImagePullPolicy: corev1.PullNever},
+		},
+	})
+	if !maps.Equal(got, map[string]bool{"shared": true, "never": true}) {
+		t.Errorf("got %v", got)
 	}
 }

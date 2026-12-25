@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -37,12 +38,13 @@ type releases struct {
 	list     []policy.Release
 	applied  []policy.Plan
 	applyErr map[string]error
+	changes  []policy.Change
 }
 
 func (r *releases) Releases(context.Context) ([]policy.Release, error) { return r.list, nil }
-func (r *releases) Apply(_ context.Context, p policy.Plan) error {
+func (r *releases) Apply(_ context.Context, p policy.Plan) ([]policy.Change, error) {
 	r.applied = append(r.applied, p)
-	return r.applyErr[p.Release.Name]
+	return r.changes, r.applyErr[p.Release.Name]
 }
 
 var lastReg *prometheus.Registry
@@ -143,5 +145,83 @@ func TestRunSweepFailureIsReturned(t *testing.T) {
 	c.Sweeper.Lister = &lister{err: errors.New("api down")}
 	if err := c.Run(context.Background()); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestRunCountsOnlyRealChanges(t *testing.T) {
+	ws := []inventory.Workload{wl("api", "findster", "oci.crackerjack.net/findster/api:meky")}
+	rel := &releases{list: []policy.Release{optIn("findster")}}
+	c, nr := setup(ws, resolver{"oci.crackerjack.net/findster/api:meky": "sha256:1"}, rel)
+	c.Changes = NewChanges(prometheus.NewRegistry())
+	var logs strings.Builder
+	c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	run := func() {
+		t.Helper()
+		if err := c.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changed := func() float64 { return testutil.ToFloat64(c.Changes.WithLabelValues("flux-system", "findster")) }
+
+	rel.changes = []policy.Change{{Workload: "Deployment/api", From: "aaa", To: "bbb"}}
+	run()
+	rel.changes = nil
+	run()
+	if got := changed(); got != 1 {
+		t.Errorf("changes = %v after one change and one no-op", got)
+	}
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "findster", "applied")); got != 2 {
+		t.Errorf("applied = %v", got)
+	}
+	want := `msg="tagnudge changed release" release=flux-system/findster workload=Deployment/api from=aaa to=bbb`
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("logs = %s", logs.String())
+	}
+
+	c.DryRun = true
+	rel.changes = []policy.Change{{Workload: "Deployment/api", To: "bbb"}}
+	logs.Reset()
+	run()
+	if got := changed(); got != 1 {
+		t.Errorf("dry run was counted: %v", got)
+	}
+	if !strings.Contains(logs.String(), "would change") || !strings.Contains(logs.String(), "from=none") {
+		t.Errorf("logs = %s", logs.String())
+	}
+}
+
+func TestRunSkipsAReleaseThatMayNotPullTheNewImage(t *testing.T) {
+	const own, hub = "oci.crackerjack.net/findster/api:meky", "redis:7"
+	w := wl("api", "findster", own)
+	w.Images = append(w.Images, hub)
+	res := resolver{own: "sha256:1", "index.docker.io/library/redis:7": "sha256:2"}
+
+	// An out-of-scope image may be cached; it never triggers a nudge.
+	w.NotAlwaysPulled = map[string]bool{hub: true}
+	rel := &releases{list: []policy.Release{optIn("findster")}}
+	c, _ := setup([]inventory.Workload{w}, res, rel)
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.applied) != 1 {
+		t.Fatalf("applied = %+v", rel.applied)
+	}
+
+	w.NotAlwaysPulled = map[string]bool{own: true}
+	rel.applied = nil
+	c, nr := setup([]inventory.Workload{w}, res, rel)
+	var logs strings.Builder
+	c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.applied) != 0 {
+		t.Errorf("applied = %+v", rel.applied)
+	}
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "findster", "skipped_pull_policy")); got != 1 {
+		t.Errorf("skipped_pull_policy = %v", got)
+	}
+	if !strings.Contains(logs.String(), "imagePullPolicy: Always") || !strings.Contains(logs.String(), own) {
+		t.Errorf("logs = %s", logs.String())
 	}
 }

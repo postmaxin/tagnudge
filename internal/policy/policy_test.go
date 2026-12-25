@@ -166,3 +166,18 @@ func TestUnparseableInScopeImageSkipsRelease(t *testing.T) {
 		t.Fatalf("out-of-scope parse failure blocked: %+v", plans)
 	}
 }
+
+func TestMalformedReferenceUnderARepositoryPrefixIsInScope(t *testing.T) {
+	scope := []string{"oci.crackerjack.net", "ghcr.io/team/api"}
+	for img, want := range map[string]bool{
+		"ghcr.io/team/api:bad tag":      true,
+		"ghcr.io/team/api@sha256:short": true,
+		"ghcr.io/team/api/sub:bad tag":  true,
+		"ghcr.io/team/api-worker:bad t": false,
+		"oci.crackerjack.net:x/a":       false,
+	} {
+		if got := rawInScope(img, scope); got != want {
+			t.Errorf("rawInScope(%q) = %v", img, got)
+		}
+	}
+}
