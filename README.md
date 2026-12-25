@@ -86,5 +86,8 @@ Metrics: `tagnudge_image_outdated`, `tagnudge_image_tag_digest_since_timestamp_s
 Notes: an image counts as outdated when the digest its pods report differs from
 the tag's manifest digest (the index digest for multi-arch tags, which is what
 containerd records for tag pulls; verify on a real node before trusting the
-alert). The first sweep after opting a release in rolls its pods once, since
+alert). When they differ, both manifests are fetched and compared: a push that
+changed only attestations (same image configs) is not outdated. The answer is
+kept in memory, so after a restart such a workload can show as outdated again
+if the registry has already garbage collected the older manifest. The first sweep after opting a release in rolls its pods once, since
 the annotation did not exist before.

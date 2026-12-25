@@ -189,3 +189,52 @@ func TestHungRegistryBecomesPerTagFailure(t *testing.T) {
 		t.Errorf("resolved=%v failed=%v", snap.Resolved, snap.Failed)
 	}
 }
+
+type comparingResolver struct {
+	*fakeResolver
+	same  bool
+	err   error
+	asked int
+}
+
+func (c *comparingResolver) SameContent(context.Context, string, string, string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked++
+	return c.same, c.err
+}
+
+func TestSameContentIsNotOutdatedAndIsRemembered(t *testing.T) {
+	ws, res := fixture()
+	c := &comparingResolver{fakeResolver: res, err: errors.New("gone")}
+	s := &Sweeper{Lister: &fakeLister{ws}, Resolver: c}
+	outdated := func() bool {
+		t.Helper()
+		snap, err := s.Sweep(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, st := range snap.Statuses {
+			if st.Workload.Name == "x" && st.Ref.Tag == "meky" {
+				return st.Outdated
+			}
+		}
+		t.Fatal("no status")
+		return false
+	}
+	if !outdated() {
+		t.Error("a failed comparison must leave the image outdated")
+	}
+	c.err, c.same = nil, true
+	if outdated() {
+		t.Error("same content must not be outdated")
+	}
+	// The old manifest is garbage collected: the answer is already known.
+	c.err, c.same = errors.New("gone"), false
+	if outdated() {
+		t.Error("answer was not remembered")
+	}
+	if c.asked != 2 {
+		t.Errorf("asked %d times, want 2", c.asked)
+	}
+}

@@ -10,6 +10,9 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrreg "github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
@@ -150,5 +153,81 @@ func TestRemoteDigestOfIndexIsTheIndexDigest(t *testing.T) {
 		if got == child.Digest.String() {
 			t.Errorf("got a platform manifest digest %s", got)
 		}
+	}
+}
+
+// pushIndex tags an index of the given images, plus a BuildKit-style
+// attestation manifest that is new every time.
+func pushIndex(t *testing.T, ref string, images ...v1.Image) string {
+	t.Helper()
+	att, err := random.Image(64, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adds := []mutate.IndexAddendum{{Add: att, Descriptor: v1.Descriptor{
+		Platform:    &v1.Platform{OS: "unknown", Architecture: "unknown"},
+		Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"},
+	}}}
+	for _, img := range images {
+		adds = append(adds, mutate.IndexAddendum{Add: img})
+	}
+	idx := mutate.AppendManifests(empty.Index, adds...)
+	tag, err := name.NewTag(ref, name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteIndex(tag, idx); err != nil {
+		t.Fatal(err)
+	}
+	h, err := idx.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.String()
+}
+
+func TestSameContent(t *testing.T) {
+	srv := httptest.NewServer(ggcrreg.New())
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	one, err := random.Image(256, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := random.Image(256, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := host + "/test/app:meky"
+	old := pushIndex(t, ref, one)
+	attestationsOnly := pushIndex(t, ref, one)
+	moved := pushIndex(t, ref, two)
+	wider := pushIndex(t, ref, one, two)
+	if old == attestationsOnly {
+		t.Fatal("test is wrong: the two indexes must have different digests")
+	}
+	plain, err := one.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &Remote{Insecure: map[string]bool{host: true}}
+	for _, c := range []struct {
+		name, a, b string
+		want       bool
+	}{
+		{"only attestations differ", old, attestationsOnly, true},
+		{"platform manifest and its index", plain.String(), old, true},
+		{"different image", old, moved, false},
+		{"extra platform", old, wider, false},
+	} {
+		got, err := r.SameContent(context.Background(), ref, c.a, c.b)
+		if err != nil || got != c.want {
+			t.Errorf("%s: %v, %v; want %v", c.name, got, err, c.want)
+		}
+	}
+	missing := "sha256:" + strings.Repeat("0", 64)
+	if _, err := r.SameContent(context.Background(), ref, missing, moved); err == nil {
+		t.Error("a manifest that is gone must be an error, not an answer")
 	}
 }
