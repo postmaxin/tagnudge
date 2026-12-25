@@ -65,6 +65,9 @@ type Plan struct {
 	// is atomic, and dropping a workload's patch would remove its annotation
 	// and roll its pods.
 	Skip string
+	// SkipPullPolicy marks a Skip caused by an in-scope container that does
+	// not set imagePullPolicy: Always.
+	SkipPullPolicy bool
 	// Generation and Previous are the release as it was listed, so that an
 	// apply can tell whether it changed anything.
 	Generation int64
@@ -107,6 +110,7 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 		scope := rel.Scope(ownRegistry)
 		perWorkload := map[string][]string{} // workload ID -> digests of its in-scope images
 		skip := ""
+		cached := "" // an in-scope image a node may not pull again
 		// An in-scope image that does not parse is in no status, but acting on
 		// the release without it would drop its workload's patch.
 		for _, w := range workloads[rel.Ref] {
@@ -120,6 +124,11 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 			if !inScope(st, scope) {
 				continue
 			}
+			// A rolled pod on a node that has the old image would keep running
+			// it, and the hash would not change again to retry.
+			if st.Workload.NotAlwaysPulled[st.Image] {
+				cached = st.Workload.ID() + " image " + st.Image
+			}
 			if st.Err != nil {
 				skip = "cannot resolve " + st.Ref.Key() + ": " + st.Err.Error()
 				continue
@@ -127,10 +136,13 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 			id := st.Workload.ID()
 			perWorkload[id] = append(perWorkload[id], st.Digest)
 		}
+		if cached != "" {
+			skip = cached + " is not imagePullPolicy: Always, so rolling its pods may not pull the new image"
+		}
 		if len(perWorkload) == 0 && skip == "" {
 			continue
 		}
-		plan := Plan{Release: rel.Ref, Skip: skip, Generation: rel.Generation, Previous: rel.Digests}
+		plan := Plan{Release: rel.Ref, Skip: skip, SkipPullPolicy: cached != "", Generation: rel.Generation, Previous: rel.Digests}
 		if skip == "" {
 			ids := make([]string, 0, len(perWorkload))
 			for id := range perWorkload {

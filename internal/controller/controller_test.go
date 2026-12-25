@@ -189,3 +189,39 @@ func TestRunCountsOnlyRealChanges(t *testing.T) {
 		t.Errorf("logs = %s", logs.String())
 	}
 }
+
+func TestRunSkipsAReleaseThatMayNotPullTheNewImage(t *testing.T) {
+	const own, hub = "oci.crackerjack.net/findster/api:meky", "redis:7"
+	w := wl("api", "findster", own)
+	w.Images = append(w.Images, hub)
+	res := resolver{own: "sha256:1", "index.docker.io/library/redis:7": "sha256:2"}
+
+	// An out-of-scope image may be cached; it never triggers a nudge.
+	w.NotAlwaysPulled = map[string]bool{hub: true}
+	rel := &releases{list: []policy.Release{optIn("findster")}}
+	c, _ := setup([]inventory.Workload{w}, res, rel)
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.applied) != 1 {
+		t.Fatalf("applied = %+v", rel.applied)
+	}
+
+	w.NotAlwaysPulled = map[string]bool{own: true}
+	rel.applied = nil
+	c, nr := setup([]inventory.Workload{w}, res, rel)
+	var logs strings.Builder
+	c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.applied) != 0 {
+		t.Errorf("applied = %+v", rel.applied)
+	}
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "findster", "skipped_pull_policy")); got != 1 {
+		t.Errorf("skipped_pull_policy = %v", got)
+	}
+	if !strings.Contains(logs.String(), "imagePullPolicy: Always") || !strings.Contains(logs.String(), own) {
+		t.Errorf("logs = %s", logs.String())
+	}
+}

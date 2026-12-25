@@ -28,7 +28,8 @@ type Controller struct {
 	Releases    Releases
 	OwnRegistry string
 	Log         *slog.Logger
-	// NudgeResult counts apply outcomes by result: applied, conflict, error, skipped.
+	// NudgeResult counts apply outcomes by result: applied, conflict, error,
+	// skipped, skipped_pull_policy.
 	NudgeResult *prometheus.CounterVec
 	// Changes counts applies that changed a release's hashes.
 	Changes *prometheus.CounterVec
@@ -41,7 +42,7 @@ type Controller struct {
 func NewNudgeResult(reg prometheus.Registerer) *prometheus.CounterVec {
 	c := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "tagnudge_nudge_total",
-		Help: "Nudge attempts per HelmRelease by result: applied, conflict, error, skipped.",
+		Help: "Nudge attempts per HelmRelease by result: applied, conflict, error, skipped, skipped_pull_policy.",
 	}, []string{"namespace", "release", "result"})
 	reg.MustRegister(c)
 	return c
@@ -91,7 +92,11 @@ func (c *Controller) nudge(ctx context.Context, plan policy.Plan) {
 	log := c.Log.With("release", plan.Release.String())
 	if plan.Skip != "" {
 		log.Warn("not nudging this sweep", "reason", plan.Skip)
-		c.count(plan, "skipped")
+		result := "skipped"
+		if plan.SkipPullPolicy {
+			result = "skipped_pull_policy"
+		}
+		c.count(plan, result)
 		return
 	}
 	changes, err := c.Releases.Apply(ctx, plan)

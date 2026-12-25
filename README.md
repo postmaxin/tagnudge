@@ -17,6 +17,11 @@ the digest behind a floating image tag moves.
   `spec.postRenderers[].kustomize.patches` entry that adds the pod-template
   annotation `tagnudge.crackerjack.im/digests: <hash>`. The hash is derived
   from the current digests, so re-asserting every sweep does not roll pods.
+- **`imagePullPolicy: Always` is required** on every in-scope container. With
+  `IfNotPresent` (the default for tags other than `latest`), a rolled pod on a
+  node that has the old image keeps running it, and nothing retries. Such a
+  release is left alone: the reason is logged each sweep and counted as
+  `tagnudge_nudge_total{result="skipped_pull_policy"}`.
   An SSA conflict means the release owns its own `postRenderers`; it is
   reported, not forced.
 

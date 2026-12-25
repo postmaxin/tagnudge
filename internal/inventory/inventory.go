@@ -32,6 +32,9 @@ type Workload struct {
 	Name      string
 	// Images are the distinct container and init container images as written.
 	Images []string
+	// NotAlwaysPulled holds the images of Images that some container pulls
+	// with a policy other than Always.
+	NotAlwaysPulled map[string]bool
 	// Release is the owning HelmRelease, nil for workloads not installed by one.
 	Release *ReleaseRef
 	// Running maps image (as written) to the distinct digests the workload's
@@ -61,7 +64,7 @@ func (k *Kube) List(ctx context.Context) ([]Workload, error) {
 	add := func(kind string, obj metav1.ObjectMeta, tpl corev1.PodSpec) {
 		w := Workload{
 			Namespace: obj.Namespace, Kind: kind, Name: obj.Name,
-			Images: images(tpl),
+			Images: images(tpl), NotAlwaysPulled: notAlwaysPulled(tpl),
 		}
 		if n, ns := obj.Labels[HelmNameLabel], obj.Labels[HelmNamespaceLabel]; n != "" && ns != "" {
 			w.Release = &ReleaseRef{Namespace: ns, Name: n}
@@ -107,6 +110,20 @@ func images(spec corev1.PodSpec) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// notAlwaysPulled reports the images whose node-cached copy a new pod may
+// reuse. The API server fills in imagePullPolicy, so it is never empty here.
+func notAlwaysPulled(spec corev1.PodSpec) map[string]bool {
+	out := map[string]bool{}
+	for _, cs := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for _, c := range cs {
+			if c.Image != "" && c.ImagePullPolicy != corev1.PullAlways {
+				out[c.Image] = true
+			}
+		}
+	}
 	return out
 }
 
