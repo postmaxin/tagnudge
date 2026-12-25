@@ -21,7 +21,8 @@ import (
 	"github.com/postmaxin/tagnudge/internal/policy"
 )
 
-// FieldManager is the server-side apply field manager.
+// FieldManager is the server-side apply field manager. deploy/admission-policy.yaml
+// names it too.
 const FieldManager = "tagnudge"
 
 // PodAnnotation is the pod-template annotation that carries the digests.

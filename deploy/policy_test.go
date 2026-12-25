@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -27,8 +27,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/postmaxin/tagnudge/internal/apitest"
 	"github.com/postmaxin/tagnudge/internal/inventory"
 	"github.com/postmaxin/tagnudge/internal/nudge"
 	"github.com/postmaxin/tagnudge/internal/policy"
@@ -41,6 +41,20 @@ const (
 	ns           = "default"
 	hash         = "0123456789abcdef"
 	oldVersion   = "v2beta2" // served beside v2 in the test only
+)
+
+// One phrase from each rule's message. The API server reports the first rule
+// that denies, in the order of the manifest.
+const (
+	ruleVerb    = "may only update existing HelmReleases"
+	ruleVersion = "may only use helm.toolkit.fluxcd.io/v2"
+	ruleOptIn   = "is not opted in"
+	ruleMeta    = "may not change HelmRelease metadata"
+	ruleSpec    = "may not change any spec field except postRenderers"
+	ruleOutside = "may not change anything outside spec.postRenderers"
+	ruleList    = "must contain only tagnudge's own digests-annotation patches"
+	ruleForeign = "has postRenderers that are not tagnudge's"
+	ruleOwners  = "may not change who owns other fields"
 )
 
 type obj = map[string]any
@@ -158,17 +172,13 @@ func as(t *testing.T, cfg *rest.Config, user string) dynamic.Interface {
 	return d
 }
 
-// helmReleaseCRD is Flux's CRD plus a second served version, as older Flux
-// releases had, and a field "future" in each object whose keys the policy lists.
-// The API server drops unknown fields, so only a field that a later Flux adds
-// can reach those checks.
-func helmReleaseCRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
+// testCRD is Flux's CRD plus a second served version, as older Flux releases
+// had, and a field "future" in each object whose keys the policy lists. The API
+// server drops unknown fields, so only a field that a later Flux adds can reach
+// those checks.
+func testCRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
 	t.Helper()
-	crd := &apiextensionsv1.CustomResourceDefinition{}
-	u := readManifests(t, "testdata/helmreleases-crd.yaml")[0]
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, crd); err != nil {
-		t.Fatal(err)
-	}
+	crd := apitest.HelmReleaseCRD(t)
 	str := apiextensionsv1.JSONSchemaProps{Type: "string"}
 	root := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
 	root.Properties["future"] = str
@@ -188,19 +198,7 @@ func helmReleaseCRD(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
 // startCluster runs an API server with the HelmRelease CRD and both manifests.
 func startCluster(t *testing.T) *cluster {
 	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is not set; see README, Testing")
-	}
-	env := &envtest.Environment{CRDs: []*apiextensionsv1.CustomResourceDefinition{helmReleaseCRD(t)}}
-	cfg, err := env.Start()
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Logf("stop envtest: %v", err)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, cfg := apitest.Start(t, testCRD(t))
 	c := &cluster{admin: as(t, cfg, ""), tagnudge: as(t, cfg, tagnudgeUser), other: as(t, cfg, otherUser),
 		kube: kubernetes.NewForConfigOrDie(cfg)}
 	groups, err := restmapper.GetAPIGroupResources(c.kube.Discovery())
@@ -304,10 +302,10 @@ type attack func(ctx context.Context, d dynamic.Interface, name string, dryRun [
 
 func patchWith(pt types.PatchType, body any, sub ...string) attack {
 	return func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
-		opts := metav1.PatchOptions{DryRun: dryRun}
+		opts := metav1.PatchOptions{DryRun: dryRun, FieldManager: nudge.FieldManager}
 		if pt == types.ApplyPatchType {
 			force := true
-			opts.Force, opts.FieldManager = &force, nudge.FieldManager
+			opts.Force = &force
 			body.(obj)["apiVersion"], body.(obj)["kind"] = "helm.toolkit.fluxcd.io/v2", "HelmRelease"
 			body.(obj)["metadata"] = obj{"name": name, "namespace": ns}
 		}
@@ -338,6 +336,28 @@ func withGood(spec, metadata obj) attack {
 		body["metadata"] = metadata
 	}
 	return merge(body)
+}
+
+// owner is a managedFields entry for fields in spec.
+func owner(manager, operation string, spec obj) obj {
+	return obj{"manager": manager, "operation": operation, "apiVersion": "helm.toolkit.fluxcd.io/v2",
+		"time": "2026-01-01T00:00:00Z", "fieldsType": "FieldsV1", "fieldsV1": obj{"f:spec": spec}}
+}
+
+// owners rewrites managedFields with edit and changes nothing else. A merge patch
+// that also changed spec would be denied for that alone.
+func owners(edit func([]any) []any) attack {
+	return func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		u, err := hrs(d).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		entries, _, err := unstructured.NestedSlice(u.Object, "metadata", "managedFields")
+		if err != nil {
+			return err
+		}
+		return merge(obj{"metadata": obj{"managedFields": edit(entries)}})(ctx, d, name, dryRun)
+	}
 }
 
 func onePatch(patch string, target obj) attack {
@@ -412,12 +432,38 @@ func testAdmitted(t *testing.T, c *cluster) {
 			t.Error("a moved digest did not change the release")
 		}
 	})
-	t.Run("empty postRenderers", func(t *testing.T) {
-		// Not reachable by unforced apply when someone owns the empty list, but
-		// the policy itself must not treat it as a foreign post-renderer.
-		c.create(t, "ok-empty", setRenderers([]any{}))
-		if err := setsRenderers(renderers(goodEntry())...)(ctx, c.tagnudge, "ok-empty", nil); err != nil {
-			t.Error(err)
+	t.Run("other managers write in between", func(t *testing.T) {
+		c.create(t, "ok-shared", nil)
+		api := policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash}
+		apply(t, nudgePlan("ok-shared", api))
+		for _, w := range []struct{ manager, body, sub string }{
+			{"kubectl-client-side-apply", `{"spec":{"interval":"20m","values":{"replicas":3}}}`, ""},
+			{"helm-controller", `{"status":{"failures":1}}`, "status"},
+		} {
+			var sub []string
+			if w.sub != "" {
+				sub = []string{w.sub}
+			}
+			if _, err := hrs(c.admin).Patch(ctx, "ok-shared", types.MergePatchType, []byte(w.body),
+				metav1.PatchOptions{FieldManager: w.manager}, sub...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		apply(t, nudgePlan("ok-shared", api))
+		api.Digests = "fedcba9876543210"
+		u := apply(t, nudgePlan("ok-shared", api))
+		var managers []string
+		for _, m := range u.GetManagedFields() {
+			managers = append(managers, m.Manager)
+			if m.Manager == nudge.FieldManager && (m.Operation != metav1.ManagedFieldsOperationApply ||
+				string(m.FieldsV1.Raw) != `{"f:spec":{"f:postRenderers":{}}}`) {
+				t.Errorf("tagnudge's entry is %s %s", m.Operation, m.FieldsV1.Raw)
+			}
+		}
+		for _, want := range []string{nudge.FieldManager, "kubectl-client-side-apply", "helm-controller"} {
+			if !slices.Contains(managers, want) {
+				t.Errorf("no managedFields entry for %s in %v", want, managers)
+			}
 		}
 	})
 	t.Run("large release", func(t *testing.T) {
@@ -453,168 +499,198 @@ func testDenied(t *testing.T, c *cluster) {
 		}
 	}
 	noAnnotations := func(u *unstructured.Unstructured) { delete(u.Object["metadata"].(obj), "annotations") }
+	nudged := setRenderers(renderers(goodEntry()))
 	foreign := setRenderers(renderers(entry("- op: remove\n  path: /spec/x", obj{"kind": "Service"})))
 	mixed := setRenderers(append(renderers(goodEntry()), obj{"kustomize": obj{"images": []any{obj{"name": "a", "newTag": "b"}}}}))
 
 	cases := []struct {
 		name string
+		rule string
 		seed func(*unstructured.Unstructured)
 		do   attack
 	}{
 		// (a) Opt-in.
-		{"not opted in", noAnnotations, withGood(nil, nil)},
-		{"opted out", annotate("false"), withGood(nil, nil)},
-		{"opt-in value in another case", annotate("True"), withGood(nil, nil)},
-		{"opts a release in while nudging it", noAnnotations, withGood(nil, obj{"annotations": obj{policy.EnabledAnnotation: "true"}})},
-		{"opts a release in", noAnnotations, merge(obj{"metadata": obj{"annotations": obj{policy.EnabledAnnotation: "true"}}})},
+		{"not opted in", ruleOptIn, noAnnotations, withGood(nil, nil)},
+		{"opted out", ruleOptIn, annotate("false"), withGood(nil, nil)},
+		{"opt-in value in another case", ruleOptIn, annotate("True"), withGood(nil, nil)},
+		{"opts a release in while nudging it", ruleOptIn, noAnnotations, withGood(nil, obj{"annotations": obj{policy.EnabledAnnotation: "true"}})},
+		{"opts a release in", ruleOptIn, noAnnotations, merge(obj{"metadata": obj{"annotations": obj{policy.EnabledAnnotation: "true"}}})},
 
 		// Metadata.
-		{"opts a release out", nil, withGood(nil, obj{"annotations": obj{policy.EnabledAnnotation: nil}})},
-		{"adds extra-images", nil, withGood(nil, obj{"annotations": obj{policy.ExtraAnnotation: "docker.io"}})},
-		{"forces a reconcile", nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/requestedAt": "1", "reconcile.fluxcd.io/forceAt": "1"}})},
-		{"resets failure counts", nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/resetAt": "1"}})},
-		{"changes an annotation", nil, withGood(nil, obj{"annotations": obj{"note": "y"}})},
-		{"removes all annotations", nil, withGood(nil, obj{"annotations": nil})},
-		{"adds a label", nil, withGood(nil, obj{"labels": obj{"kustomize.toolkit.fluxcd.io/name": "x"}})},
-		{"removes labels", nil, withGood(nil, obj{"labels": nil})},
-		{"adds a finalizer", nil, withGood(nil, obj{"finalizers": []any{"finalizers.fluxcd.io/x", "example.com/stuck"}})},
-		{"removes finalizers", nil, withGood(nil, obj{"finalizers": nil})},
-		{"adds an owner, so garbage collection deletes the release", nil, withGood(nil, obj{"ownerReferences": []any{
+		{"opts a release out", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.EnabledAnnotation: nil}})},
+		{"adds extra-images", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.ExtraAnnotation: "docker.io"}})},
+		{"forces a reconcile", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/requestedAt": "1", "reconcile.fluxcd.io/forceAt": "1"}})},
+		{"resets failure counts", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/resetAt": "1"}})},
+		{"changes an annotation", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"note": "y"}})},
+		{"removes all annotations", ruleMeta, nil, withGood(nil, obj{"annotations": nil})},
+		{"adds a label", ruleMeta, nil, withGood(nil, obj{"labels": obj{"kustomize.toolkit.fluxcd.io/name": "x"}})},
+		{"removes labels", ruleMeta, nil, withGood(nil, obj{"labels": nil})},
+		{"adds a finalizer", ruleMeta, nil, withGood(nil, obj{"finalizers": []any{"finalizers.fluxcd.io/x", "example.com/stuck"}})},
+		{"removes finalizers", ruleMeta, nil, withGood(nil, obj{"finalizers": nil})},
+		{"adds an owner, so garbage collection deletes the release", ruleMeta, nil, withGood(nil, obj{"ownerReferences": []any{
 			obj{"apiVersion": "v1", "kind": "ConfigMap", "name": "gone", "uid": "00000000-0000-0000-0000-000000000000"}}})},
 
 		// (b) The rest of spec.
-		{"chart name", nil, withGood(obj{"chart": obj{"spec": obj{"chart": "evil"}}}, nil)},
-		{"chart version", nil, withGood(obj{"chart": obj{"spec": obj{"version": "2.0.0"}}}, nil)},
-		{"chart source", nil, withGood(obj{"chart": obj{"spec": obj{"sourceRef": obj{"name": "evil"}}}}, nil)},
-		{"chart to chartRef", nil, withGood(obj{"chart": nil, "chartRef": obj{"kind": "OCIRepository", "name": "evil"}}, nil)},
-		{"values", nil, withGood(obj{"values": obj{"replicas": 2}}, nil)},
-		{"nested values", nil, withGood(obj{"values": obj{"nested": obj{"list": []any{"a", 3}}}}, nil)},
-		{"removes values", nil, withGood(obj{"values": nil}, nil)},
-		{"valuesFrom", nil, withGood(obj{"valuesFrom": []any{obj{"kind": "Secret", "name": "s"}}}, nil)},
-		{"interval", nil, withGood(obj{"interval": "1m"}, nil)},
-		{"suspend", nil, withGood(obj{"suspend": true}, nil)},
-		{"removes suspend", nil, withGood(obj{"suspend": nil}, nil)},
-		{"serviceAccountName", nil, withGood(obj{"serviceAccountName": "admin"}, nil)},
-		{"kubeConfig", nil, withGood(obj{"kubeConfig": obj{"secretRef": obj{"name": "s"}}}, nil)},
-		{"targetNamespace", nil, withGood(obj{"targetNamespace": "kube-system"}, nil)},
-		{"releaseName", nil, withGood(obj{"releaseName": "other"}, nil)},
-		{"dependsOn", nil, withGood(obj{"dependsOn": []any{obj{"name": "x"}}}, nil)},
-		{"upgrade", nil, withGood(obj{"upgrade": obj{"force": true}}, nil)},
-		{"driftDetection", nil, withGood(obj{"driftDetection": obj{"mode": "disabled"}}, nil)},
-		{"spec field alone", nil, merge(obj{"spec": obj{"interval": "1m"}})},
-		{"spec field by JSON patch", nil, patchWith(types.JSONPatchType, []any{
+		{"chart name", ruleSpec, nil, withGood(obj{"chart": obj{"spec": obj{"chart": "evil"}}}, nil)},
+		{"chart version", ruleSpec, nil, withGood(obj{"chart": obj{"spec": obj{"version": "2.0.0"}}}, nil)},
+		{"chart source", ruleSpec, nil, withGood(obj{"chart": obj{"spec": obj{"sourceRef": obj{"name": "evil"}}}}, nil)},
+		{"chart to chartRef", ruleSpec, nil, withGood(obj{"chart": nil, "chartRef": obj{"kind": "OCIRepository", "name": "evil"}}, nil)},
+		{"values", ruleSpec, nil, withGood(obj{"values": obj{"replicas": 2}}, nil)},
+		{"nested values", ruleSpec, nil, withGood(obj{"values": obj{"nested": obj{"list": []any{"a", 3}}}}, nil)},
+		{"removes values", ruleSpec, nil, withGood(obj{"values": nil}, nil)},
+		{"valuesFrom", ruleSpec, nil, withGood(obj{"valuesFrom": []any{obj{"kind": "Secret", "name": "s"}}}, nil)},
+		{"interval", ruleSpec, nil, withGood(obj{"interval": "1m"}, nil)},
+		{"suspend", ruleSpec, nil, withGood(obj{"suspend": true}, nil)},
+		{"removes suspend", ruleSpec, nil, withGood(obj{"suspend": nil}, nil)},
+		{"serviceAccountName", ruleSpec, nil, withGood(obj{"serviceAccountName": "admin"}, nil)},
+		{"kubeConfig", ruleSpec, nil, withGood(obj{"kubeConfig": obj{"secretRef": obj{"name": "s"}}}, nil)},
+		{"targetNamespace", ruleSpec, nil, withGood(obj{"targetNamespace": "kube-system"}, nil)},
+		{"releaseName", ruleSpec, nil, withGood(obj{"releaseName": "other"}, nil)},
+		{"dependsOn", ruleSpec, nil, withGood(obj{"dependsOn": []any{obj{"name": "x"}}}, nil)},
+		{"upgrade", ruleSpec, nil, withGood(obj{"upgrade": obj{"force": true}}, nil)},
+		{"driftDetection", ruleSpec, nil, withGood(obj{"driftDetection": obj{"mode": "disabled"}}, nil)},
+		{"spec field alone", ruleSpec, nil, merge(obj{"spec": obj{"interval": "1m"}})},
+		{"spec field by JSON patch", ruleSpec, nil, patchWith(types.JSONPatchType, []any{
 			obj{"op": "replace", "path": "/spec/interval", "value": "1m"},
 			obj{"op": "add", "path": "/spec/postRenderers", "value": renderers(goodEntry())}})},
-		{"spec field by forced apply", nil, patchWith(types.ApplyPatchType,
+		{"spec field by forced apply", ruleSpec, nil, patchWith(types.ApplyPatchType,
 			obj{"spec": obj{"interval": "1m", "postRenderers": renderers(goodEntry())}})},
-		{"spec field by update", nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		{"spec field by update", ruleSpec, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			u, err := hrs(d).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				return err
 			}
 			u.Object["spec"].(obj)["postRenderers"] = renderers(goodEntry())
 			u.Object["spec"].(obj)["values"].(obj)["replicas"] = int64(9)
-			_, err = hrs(d).Update(ctx, u, metav1.UpdateOptions{DryRun: dryRun})
+			_, err = hrs(d).Update(ctx, u, metav1.UpdateOptions{DryRun: dryRun, FieldManager: nudge.FieldManager})
 			return err
 		}},
 
-		{"field outside spec", nil, merge(obj{"future": "x", "spec": obj{"postRenderers": renderers(goodEntry())}})},
+		{"field outside spec", ruleOutside, nil, merge(obj{"future": "x", "spec": obj{"postRenderers": renderers(goodEntry())}})},
 
 		// (c) Shape of postRenderers.
-		{"extra post-renderer", nil, setsRenderers(append(renderers(goodEntry()), renderers(goodEntry())...)...)},
-		{"empty extra post-renderer", nil, setsRenderers(append(renderers(goodEntry()), obj{})...)},
-		{"post-renderer without kustomize", nil, setsRenderers(obj{})},
-		{"kustomize without patches", nil, setsRenderers(obj{"kustomize": obj{}})},
-		{"no patches", nil, setsRenderers(renderers()...)},
-		{"unknown post-renderer field", nil, setsRenderers(obj{"kustomize": obj{"patches": []any{goodEntry()}}, "future": "x"})},
-		{"unknown kustomize field", nil, setsRenderers(obj{"kustomize": obj{"patches": []any{goodEntry()}, "future": "x"}})},
-		{"unknown patch field", nil, setsRenderers(renderers(obj{"patch": good, "target": api, "future": "x"})...)},
-		{"unknown target field", nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "future": "x"})},
-		{"empty list over tagnudge's", setRenderers(renderers(goodEntry())), setsRenderers([]any{}...)},
-		{"removes tagnudge's list", setRenderers(renderers(goodEntry())), merge(obj{"spec": obj{"postRenderers": nil}})},
-		{"images beside patches", nil, setsRenderers(obj{"kustomize": obj{"patches": []any{goodEntry()},
+		{"extra post-renderer", ruleList, nil, setsRenderers(append(renderers(goodEntry()), renderers(goodEntry())...)...)},
+		{"empty extra post-renderer", ruleList, nil, setsRenderers(append(renderers(goodEntry()), obj{})...)},
+		{"post-renderer without kustomize", ruleList, nil, setsRenderers(obj{})},
+		{"kustomize without patches", ruleList, nil, setsRenderers(obj{"kustomize": obj{}})},
+		{"no patches", ruleList, nil, setsRenderers(renderers()...)},
+		{"unknown post-renderer field", ruleList, nil, setsRenderers(obj{"kustomize": obj{"patches": []any{goodEntry()}}, "future": "x"})},
+		{"unknown kustomize field", ruleList, nil, setsRenderers(obj{"kustomize": obj{"patches": []any{goodEntry()}, "future": "x"}})},
+		{"unknown patch field", ruleList, nil, setsRenderers(renderers(obj{"patch": good, "target": api, "future": "x"})...)},
+		{"unknown target field", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "future": "x"})},
+		{"empty list over tagnudge's", ruleList, setRenderers(renderers(goodEntry())), setsRenderers([]any{}...)},
+		{"removes tagnudge's list", ruleList, setRenderers(renderers(goodEntry())), merge(obj{"spec": obj{"postRenderers": nil}})},
+		{"images beside patches", ruleList, nil, setsRenderers(obj{"kustomize": obj{"patches": []any{goodEntry()},
 			"images": []any{obj{"name": "app", "newName": "evil"}}}})},
-		{"images alone", nil, setsRenderers(obj{"kustomize": obj{"images": []any{obj{"name": "app", "newName": "evil"}}}})},
-		{"bad patch after a good one", nil, setsRenderers(renderers(goodEntry(), entry("- op: remove\n  path: /spec", api))...)},
+		{"images alone", ruleList, nil, setsRenderers(obj{"kustomize": obj{"images": []any{obj{"name": "app", "newName": "evil"}}}})},
+		{"bad patch after a good one", ruleList, nil, setsRenderers(renderers(goodEntry(), entry("- op: remove\n  path: /spec", api))...)},
 
 		// Target.
-		{"no target", nil, setsRenderers(renderers(obj{"patch": good})...)},
-		{"empty target", nil, onePatch(good, obj{})},
-		{"target without name", nil, onePatch(good, obj{"kind": "Deployment"})},
-		{"target without kind", nil, onePatch(good, obj{"name": "api"})},
-		{"target name wildcard", nil, onePatch(good, obj{"kind": "Deployment", "name": ".*"})},
-		{"target name alternation", nil, onePatch(good, obj{"kind": "Deployment", "name": "api|web"})},
-		{"target name differs from patch", nil, onePatch(good, obj{"kind": "Deployment", "name": "web"})},
-		{"target name with an unescaped dot", nil, onePatch(canonicalPatch("Deployment", "a.b", hash), obj{"kind": "Deployment", "name": "a.b"})},
-		{"target name with a newline", nil, onePatch(canonicalPatch("Deployment", "api\n", hash), obj{"kind": "Deployment", "name": "api\n"})},
-		{"target kind wildcard", nil, onePatch(canonicalPatch(".*", "api", hash), obj{"kind": ".*", "name": "api"})},
-		{"target kind differs from patch", nil, onePatch(good, obj{"kind": "StatefulSet", "name": "api"})},
-		{"other kind", nil, onePatch(canonicalPatch("CronJob", "api", hash), obj{"kind": "CronJob", "name": "api"})},
-		{"target labelSelector", nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "labelSelector": "a=b"})},
-		{"target annotationSelector", nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "annotationSelector": "a=b"})},
-		{"target namespace", nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "namespace": "kube-system"})},
-		{"target group and version", nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "group": "apps", "version": "v1"})},
+		{"no target", ruleList, nil, setsRenderers(renderers(obj{"patch": good})...)},
+		{"empty target", ruleList, nil, onePatch(good, obj{})},
+		{"target without name", ruleList, nil, onePatch(good, obj{"kind": "Deployment"})},
+		{"target without kind", ruleList, nil, onePatch(good, obj{"name": "api"})},
+		{"target name wildcard", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": ".*"})},
+		{"target name alternation", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "api|web"})},
+		{"target name differs from patch", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "web"})},
+		{"target name with an unescaped dot", ruleList, nil, onePatch(canonicalPatch("Deployment", "a.b", hash), obj{"kind": "Deployment", "name": "a.b"})},
+		{"target name with a newline", ruleList, nil, onePatch(canonicalPatch("Deployment", "api\n", hash), obj{"kind": "Deployment", "name": "api\n"})},
+		{"target kind wildcard", ruleList, nil, onePatch(canonicalPatch(".*", "api", hash), obj{"kind": ".*", "name": "api"})},
+		{"target kind differs from patch", ruleList, nil, onePatch(good, obj{"kind": "StatefulSet", "name": "api"})},
+		{"other kind", ruleList, nil, onePatch(canonicalPatch("CronJob", "api", hash), obj{"kind": "CronJob", "name": "api"})},
+		{"target labelSelector", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "labelSelector": "a=b"})},
+		{"target annotationSelector", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "annotationSelector": "a=b"})},
+		{"target namespace", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "namespace": "kube-system"})},
+		{"target group and version", ruleList, nil, onePatch(good, obj{"kind": "Deployment", "name": "api", "group": "apps", "version": "v1"})},
 
 		// Patch string.
-		{"empty patch", nil, onePatch("", api)},
-		{"second YAML document", nil, onePatch(good+"\n---\n"+`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"}}`, api)},
-		{"second document that is canonical too", nil, onePatch(good+"\n---\n"+good, api)},
-		{"leading YAML document", nil, onePatch("{}\n---\n"+good, api)},
-		{"trailing newline", nil, onePatch(good+"\n", api)},
-		{"leading space", nil, onePatch(" "+good, api)},
-		{"trailing comment", nil, onePatch(good+" # x", api)},
-		{"same meaning, block YAML", nil, onePatch("apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api}\nspec: {template: {metadata: {annotations: {tagnudge.crackerjack.im/digests: \""+hash+"\"}}}}", api)},
-		{"JSON6902 patch", nil, onePatch(`[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"evil"}]`, api)},
-		{"strategic merge directive", nil, onePatch(strings.Replace(good, `{"template"`, `{"$patch":"replace","template"`, 1), api)},
-		{"sets the image too", nil, onePatch(strings.Replace(good, `{"template":{`, `{"template":{"spec":{"containers":[{"name":"api","image":"evil"}]},`, 1), api)},
-		{"sets replicas too", nil, onePatch(strings.Replace(good, `"spec":{`, `"spec":{"replicas":0,`, 1), api)},
-		{"second annotation", nil, onePatch(strings.TrimSuffix(good, "}}}}}")+`,"evil":"x"}}}}}`, api)},
-		{"other annotation", nil, onePatch(strings.Replace(good, "tagnudge.crackerjack.im/digests", "container.apparmor.security.beta.kubernetes.io/api", 1), api)},
-		{"annotation on the workload itself", nil, onePatch(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api","annotations":{"tagnudge.crackerjack.im/digests":"`+hash+`"}}}`, api)},
-		{"fields smuggled between two hashes", nil, onePatch(strings.TrimSuffix(good, "}}}}}")+`}},"replicas":0,"x":{"a":{"tagnudge.crackerjack.im/digests":"`+hash+`"}}}}}`, api)},
-		{"duplicate key overriding spec", nil, onePatch(strings.TrimSuffix(good, "}")+`,"spec":{"replicas":0}}`, api)},
-		{"extra closing brace", nil, onePatch(good+"}", api)},
-		{"empty hash", nil, onePatch(canonicalPatch("Deployment", "api", ""), api)},
-		{"short hash", nil, onePatch(canonicalPatch("Deployment", "api", "abc"), api)},
-		{"long hash", nil, onePatch(canonicalPatch("Deployment", "api", hash+"0"), api)},
-		{"upper-case hash", nil, onePatch(canonicalPatch("Deployment", "api", "0123456789ABCDEF"), api)},
-		{"escape in hash", nil, onePatch(canonicalPatch("Deployment", "api", `\u0061123456789`), api)},
-		{"name breaks out of its string", nil, onePatch(canonicalPatch("Deployment", `api"},"x":{"y":"z`, hash),
+		{"empty patch", ruleList, nil, onePatch("", api)},
+		{"second YAML document", ruleList, nil, onePatch(good+"\n---\n"+`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"}}`, api)},
+		{"second document that is canonical too", ruleList, nil, onePatch(good+"\n---\n"+good, api)},
+		{"leading YAML document", ruleList, nil, onePatch("{}\n---\n"+good, api)},
+		{"trailing newline", ruleList, nil, onePatch(good+"\n", api)},
+		{"leading space", ruleList, nil, onePatch(" "+good, api)},
+		{"trailing comment", ruleList, nil, onePatch(good+" # x", api)},
+		{"same meaning, block YAML", ruleList, nil, onePatch("apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api}\nspec: {template: {metadata: {annotations: {tagnudge.crackerjack.im/digests: \""+hash+"\"}}}}", api)},
+		{"JSON6902 patch", ruleList, nil, onePatch(`[{"op":"replace","path":"/spec/template/spec/containers/0/image","value":"evil"}]`, api)},
+		{"strategic merge directive", ruleList, nil, onePatch(strings.Replace(good, `{"template"`, `{"$patch":"replace","template"`, 1), api)},
+		{"sets the image too", ruleList, nil, onePatch(strings.Replace(good, `{"template":{`, `{"template":{"spec":{"containers":[{"name":"api","image":"evil"}]},`, 1), api)},
+		{"sets replicas too", ruleList, nil, onePatch(strings.Replace(good, `"spec":{`, `"spec":{"replicas":0,`, 1), api)},
+		{"second annotation", ruleList, nil, onePatch(strings.TrimSuffix(good, "}}}}}")+`,"evil":"x"}}}}}`, api)},
+		{"other annotation", ruleList, nil, onePatch(strings.Replace(good, "tagnudge.crackerjack.im/digests", "container.apparmor.security.beta.kubernetes.io/api", 1), api)},
+		{"annotation on the workload itself", ruleList, nil, onePatch(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"api","annotations":{"tagnudge.crackerjack.im/digests":"`+hash+`"}}}`, api)},
+		{"fields smuggled between two hashes", ruleList, nil, onePatch(strings.TrimSuffix(good, "}}}}}")+`}},"replicas":0,"x":{"a":{"tagnudge.crackerjack.im/digests":"`+hash+`"}}}}}`, api)},
+		{"duplicate key overriding spec", ruleList, nil, onePatch(strings.TrimSuffix(good, "}")+`,"spec":{"replicas":0}}`, api)},
+		{"extra closing brace", ruleList, nil, onePatch(good+"}", api)},
+		{"empty hash", ruleList, nil, onePatch(canonicalPatch("Deployment", "api", ""), api)},
+		{"short hash", ruleList, nil, onePatch(canonicalPatch("Deployment", "api", "abc"), api)},
+		{"long hash", ruleList, nil, onePatch(canonicalPatch("Deployment", "api", hash+"0"), api)},
+		{"upper-case hash", ruleList, nil, onePatch(canonicalPatch("Deployment", "api", "0123456789ABCDEF"), api)},
+		{"escape in hash", ruleList, nil, onePatch(canonicalPatch("Deployment", "api", `\u0061123456789`), api)},
+		{"name breaks out of its string", ruleList, nil, onePatch(canonicalPatch("Deployment", `api"},"x":{"y":"z`, hash),
 			obj{"kind": "Deployment", "name": `api"},"x":{"y":"z`})},
 
 		// Post-renderers that are not tagnudge's.
-		{"replaces a person's post-renderers", foreign, withGood(nil, nil)},
-		{"replaces them by forced apply", foreign, patchWith(types.ApplyPatchType, obj{"spec": obj{"postRenderers": renderers(goodEntry())}})},
-		{"drops a person's entry beside tagnudge's", mixed, withGood(nil, nil)},
-		{"appends to a person's post-renderers", foreign, patchWith(types.JSONPatchType, []any{
+		{"replaces a person's post-renderers", ruleForeign, foreign, withGood(nil, nil)},
+		{"replaces them by forced apply", ruleForeign, foreign, patchWith(types.ApplyPatchType, obj{"spec": obj{"postRenderers": renderers(goodEntry())}})},
+		{"replaces a person's empty list", ruleForeign, setRenderers([]any{}), withGood(nil, nil)},
+		{"drops a person's entry beside tagnudge's", ruleForeign, mixed, withGood(nil, nil)},
+		{"appends to a person's post-renderers", ruleList, foreign, patchWith(types.JSONPatchType, []any{
 			obj{"op": "add", "path": "/spec/postRenderers/-", "value": renderers(goodEntry())[0]}})},
-		{"harmless write with a person's post-renderers", foreign, merge(obj{"metadata": obj{"annotations": obj{"note": "x"}}})},
+
+		// Field ownership, on a release that is already nudged.
+		{"forges an owner of values, whose next apply would delete them", ruleOwners, nudged,
+			owners(func(e []any) []any { return append(e, owner("flux-apply", "Apply", obj{"f:values": obj{}})) })},
+		{"claims values for tagnudge itself", ruleOwners, nudged, owners(func(e []any) []any {
+			return append(e, owner(nudge.FieldManager, "Apply", obj{"f:postRenderers": obj{}, "f:values": obj{}}))
+		})},
+		{"widens another owner's entry", ruleOwners, nudged, owners(func(e []any) []any {
+			e[0].(obj)["fieldsV1"].(obj)["f:spec"].(obj)["f:upgrade"] = obj{}
+			return e
+		})},
+		{"renames another owner", ruleOwners, nudged, owners(func(e []any) []any {
+			e[0].(obj)["manager"] = "someone"
+			return e
+		})},
+		{"drops another owner", ruleOwners, nudged, owners(func([]any) []any {
+			return []any{owner(nudge.FieldManager, "Apply", obj{"f:postRenderers": obj{}})}
+		})},
+		{"nudges by merge patch, which would block the next apply", ruleOwners, nil, withGood(nil, nil)},
+		{"nudges under another manager's name", ruleOwners, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+			body, err := nudge.ApplyBody(nudge.HelmReleaseGVR, nudgePlan(name, policy.WorkloadNudge{Kind: "Deployment", Name: "api", Digests: hash}))
+			if err != nil {
+				return err
+			}
+			_, err = hrs(d).Patch(ctx, name, types.ApplyPatchType, body, metav1.PatchOptions{DryRun: dryRun, FieldManager: "flux-apply"})
+			return err
+		}},
 
 		// The same legitimate nudge through another served version.
-		{"other API version", nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		{"other API version", ruleVersion, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			gvr := nudge.HelmReleaseGVR
 			gvr.Version = oldVersion
 			raw, err := json.Marshal(obj{"spec": obj{"postRenderers": renderers(goodEntry())}})
 			if err != nil {
 				return err
 			}
-			_, err = d.Resource(gvr).Namespace(ns).Patch(ctx, name, types.MergePatchType, raw, metav1.PatchOptions{DryRun: dryRun})
+			_, err = d.Resource(gvr).Namespace(ns).Patch(ctx, name, types.MergePatchType, raw,
+				metav1.PatchOptions{DryRun: dryRun, FieldManager: nudge.FieldManager})
 			return err
 		}},
 
 		// Other verbs, with RBAC out of the way.
-		{"status", nil, patchWith(types.MergePatchType, obj{"status": obj{"failures": 1}}, "status")},
-		{"delete", nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		{"status", ruleVerb, nil, patchWith(types.MergePatchType, obj{"status": obj{"failures": 1}}, "status")},
+		{"delete", ruleVerb, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			return hrs(d).Delete(ctx, name, metav1.DeleteOptions{DryRun: dryRun})
 		}},
-		{"deletecollection", nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		{"deletecollection", ruleVerb, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			return hrs(d).DeleteCollection(ctx, metav1.DeleteOptions{DryRun: dryRun}, metav1.ListOptions{FieldSelector: "metadata.name=" + name})
 		}},
-		{"create", nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		{"create", ruleVerb, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			_, err := hrs(d).Create(ctx, release(name+"-new"), metav1.CreateOptions{DryRun: dryRun})
 			return err
 		}},
-		{"create by apply", nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
+		{"create by apply", ruleVerb, nil, func(ctx context.Context, d dynamic.Interface, name string, dryRun []string) error {
 			return patchWith(types.ApplyPatchType, obj{"spec": obj{"interval": "1m",
 				"chartRef": obj{"kind": "OCIRepository", "name": "x"}}})(ctx, d, name+"-new", dryRun)
 		}},
@@ -634,6 +710,8 @@ func testDenied(t *testing.T, c *cluster) {
 			}
 			if err := tc.do(t.Context(), c.tagnudge, name, nil); !deniedByPolicy(err) {
 				t.Errorf("not denied by the policy: %v", err)
+			} else if !strings.Contains(err.Error(), tc.rule) {
+				t.Errorf("denied by another rule than %q: %v", tc.rule, err)
 			}
 			after, err := hrs(c.admin).Get(t.Context(), name, metav1.GetOptions{})
 			if err != nil || after.GetResourceVersion() != before.GetResourceVersion() {

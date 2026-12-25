@@ -1,10 +1,5 @@
-//go:build envtest
+// Tests against a real API server with the HelmRelease CRD; see README, Testing.
 
-// Tests against a real API server with the HelmRelease CRD (helm-controller
-// v1.6.4, testdata/). Run with:
-//
-//	KUBEBUILDER_ASSETS=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.x -p path) \
-//	  go test -tags envtest ./...
 package nudge
 
 import (
@@ -22,6 +17,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	"github.com/postmaxin/tagnudge/internal/apitest"
 	"github.com/postmaxin/tagnudge/internal/inventory"
 	"github.com/postmaxin/tagnudge/internal/policy"
 )
@@ -34,16 +30,7 @@ type cluster struct {
 
 func startCluster(t *testing.T) *cluster {
 	t.Helper()
-	env := &envtest.Environment{CRDDirectoryPaths: []string{"testdata"}, ErrorIfCRDPathMissing: true}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("start envtest (is KUBEBUILDER_ASSETS set?): %v", err)
-	}
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Logf("stop envtest: %v", err)
-		}
-	})
+	env, cfg := apitest.Start(t, apitest.HelmReleaseCRD(t))
 	dyn, err := dynamic.NewForConfig(cfg)
 	if err != nil {
 		t.Fatal(err)

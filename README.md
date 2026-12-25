@@ -17,13 +17,13 @@ the digest behind a floating image tag moves.
   `spec.postRenderers[].kustomize.patches` entry that adds the pod-template
   annotation `tagnudge.crackerjack.im/digests: <hash>`. The hash is derived
   from the current digests, so re-asserting every sweep does not roll pods.
+  An SSA conflict means the release owns its own `postRenderers`; it is
+  reported, not forced.
 - **`imagePullPolicy: Always` is required** on every in-scope container. With
   `IfNotPresent` (the default for tags other than `latest`), a rolled pod on a
   node that has the old image keeps running it, and nothing retries. Such a
   release is left alone: the reason is logged each sweep and counted as
   `tagnudge_nudge_total{result="skipped_pull_policy"}`.
-  An SSA conflict means the release owns its own `postRenderers`; it is
-  reported, not forced.
 
 Design: `docs/superpowers/specs/2026-11-13-meky-ci-design.md` in
 postmaxin/network.
@@ -56,18 +56,11 @@ only, so change it along with the ServiceAccount or `--helmrelease-version`.
 
 What a stolen token can still do: roll the pods of opted-in releases as often as
 it likes (each one a Helm upgrade, hooks included), hold back their nudges by
-writing a stale hash, rewrite `managedFields` on them, and read every pod and
-HelmRelease spec, inline values included.
-
-### Testing
-
-`go test ./...` skips the admission policy suite unless `KUBEBUILDER_ASSETS`
-points at a kube-apiserver and etcd. CI always runs it. Locally:
-
-```
-export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3 use 1.35.x -p path)"
-go test ./deploy/
-```
+writing a stale hash or leaving out a workload, and read every pod and
+HelmRelease spec, inline values included. It cannot change `managedFields`
+beyond what its own apply records. That matters because server-side apply
+deletes a field when its recorded owner stops sending it, so a forged entry
+could make someone else's next apply delete `spec.values`.
 
 ### Helm remediation
 
@@ -146,3 +139,18 @@ changed only attestations (same image configs) is not outdated. The answer is
 kept in memory, so after a restart such a workload can show as outdated again
 if the registry has already garbage collected the older manifest. The first sweep after opting a release in rolls its pods once, since
 the annotation did not exist before.
+
+## Testing
+
+`go test ./...` runs everything. Two suites, in `deploy/` (the admission policy)
+and `internal/nudge/`, need a real API server and find it through
+`KUBEBUILDER_ASSETS`. Without that variable they are skipped, or fail if `CI` is
+set. Kubernetes 1.35 matches meky:
+
+```
+export KUBEBUILDER_ASSETS="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3 use 1.35.x -p path)"
+go test ./...
+```
+
+Both use the HelmRelease CRD in `internal/apitest/testdata/`, the one that meky's
+flux2 chart (2.19.1) installs.

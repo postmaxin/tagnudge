@@ -62,6 +62,10 @@ spec:
               p.patch.substring(size(h)).matches(r'^[0-9a-f]{16}"[}]{5}$'))
           )
         )
+    # Who owns which fields, in the new and the old object.
+    - name: owners
+      expression: >-
+        [object, oldObject].map(o, has(o.metadata.managedFields) ? o.metadata.managedFields : [])
   validations:
     - expression: request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '')
       message: tagnudge may only update existing HelmReleases, not create, delete or touch subresources
@@ -77,8 +81,8 @@ spec:
         oldObject.metadata.annotations['tagnudge.crackerjack.im/enabled'] == 'true'
       message: "the HelmRelease is not opted in (annotation tagnudge.crackerjack.im/enabled: \"true\")"
       reason: Forbidden
-    # Annotations, labels, finalizers and ownerReferences included. The three
-    # exceptions are bookkeeping that the API server changes on every write.
+    # Annotations, labels, finalizers and ownerReferences included. The API server
+    # sets generation and resourceVersion; the last rule covers managedFields.
     - expression: >-
         dyn(object.metadata).all(k, k in ['managedFields', 'generation', 'resourceVersion'] ||
           (k in dyn(oldObject.metadata) && dyn(object.metadata)[k] == dyn(oldObject.metadata)[k])) &&
@@ -86,6 +90,9 @@ spec:
           k in dyn(object.metadata))
       message: tagnudge may not change HelmRelease metadata
       reason: Forbidden
+    # CEL compares an integer with a float by value, so 1 and 1.0 are equal here.
+    # The API server stores both as 1. Only an integer above 2^53 in values could
+    # be changed this way, to the float nearest to it.
     - expression: >-
         dyn(object.spec).all(k, k == 'postRenderers' ||
           (k in dyn(oldObject.spec) && dyn(object.spec)[k] == dyn(oldObject.spec)[k])) &&
@@ -102,10 +109,24 @@ spec:
       message: spec.postRenderers must contain only tagnudge's own digests-annotation patches
       reason: Forbidden
     # Otherwise a forced write could drop a post-renderer that a person put there.
-    - expression: >-
-        !has(oldObject.spec.postRenderers) || size(oldObject.spec.postRenderers) == 0 ||
-        variables.canonical[1]
+    - expression: "!has(oldObject.spec.postRenderers) || variables.canonical[1]"
       message: the HelmRelease has postRenderers that are not tagnudge's, and tagnudge may not replace them
+      reason: Forbidden
+    # managedFields is writable, and server-side apply trusts it: when a manager
+    # applies again and leaves out a field it is recorded as owning, the field is
+    # deleted. A forged entry could so make someone else's next apply delete
+    # spec.values, or stop a deletion that should happen. So other managers'
+    # entries must stay as they are, and tagnudge's may only be what its
+    # server-side apply records. This also rules out every other kind of patch,
+    # and applying under another field manager.
+    - expression: >-
+        variables.owners[0].all(m,
+          has(m.manager) && m.manager == 'tagnudge'
+            ? m.operation == 'Apply' && has(m.fieldsV1) && m.fieldsV1 == {'f:spec': {'f:postRenderers': {}}}
+            : m in variables.owners[1]) &&
+        variables.owners[1].all(m,
+          (has(m.manager) && m.manager == 'tagnudge') || m in variables.owners[0])
+      message: tagnudge may only server-side apply as field manager tagnudge, and may not change who owns other fields
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
