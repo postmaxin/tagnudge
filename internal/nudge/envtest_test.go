@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,6 +114,21 @@ func nudgePlan(name, digests string) policy.Plan {
 	}
 }
 
+// listed fills in the plan what a pass reads from the release list.
+func (c *cluster) listed(plan policy.Plan) policy.Plan {
+	c.t.Helper()
+	releases, err := c.client.Releases(context.Background())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	for _, r := range releases {
+		if r.Ref == plan.Release {
+			plan.Generation, plan.Previous = r.Generation, r.Digests
+		}
+	}
+	return plan
+}
+
 const ownPostRenderers = `  postRenderers:
     - kustomize:
         patches:
@@ -123,32 +139,55 @@ const ownPostRenderers = `  postRenderers:
 func TestAgainstAPIServer(t *testing.T) {
 	c := startCluster(t)
 	ctx := context.Background()
-	must := func(err error) {
-		t.Helper()
+	// apply lists the release first, as a pass does, then applies.
+	apply := func(plan policy.Plan) []policy.Change {
+		c.t.Helper()
+		changed, err := c.client.Apply(ctx, c.listed(plan))
 		if err != nil {
-			t.Fatal(err)
+			c.t.Fatal(err)
 		}
+		return changed
 	}
 
 	t.Run("applying twice leaves the generation unchanged", func(t *testing.T) {
 		c.t = t
 		c.apply("twice", "5m", "")
-		must(c.client.Apply(ctx, nudgePlan("twice", "aaa")))
+		want := []policy.Change{{Workload: "Deployment/api", To: "aaa"}}
+		if got := apply(nudgePlan("twice", "aaa")); !slices.Equal(got, want) {
+			t.Errorf("first apply changed %v", got)
+		}
 		first := c.get("twice").GetGeneration()
-		must(c.client.Apply(ctx, nudgePlan("twice", "aaa")))
+		if got := apply(nudgePlan("twice", "aaa")); len(got) != 0 {
+			t.Errorf("identical apply reports %v", got)
+		}
 		if got := c.get("twice").GetGeneration(); got != first {
 			t.Errorf("generation %d -> %d on an identical apply", first, got)
 		}
-		must(c.client.Apply(ctx, nudgePlan("twice", "bbb")))
-		if got := c.get("twice").GetGeneration(); got == first {
-			t.Errorf("generation stayed %d although the hash changed", got)
+		want = []policy.Change{{Workload: "Deployment/api", From: "aaa", To: "bbb"}}
+		if got := apply(nudgePlan("twice", "bbb")); !slices.Equal(got, want) {
+			t.Errorf("new hash reports %v", got)
+		}
+	})
+
+	t.Run("a dry run reports what would change and persists nothing", func(t *testing.T) {
+		c.t = t
+		c.apply("dry", "5m", "")
+		c.client.DryRun = true
+		defer func() { c.client.DryRun = false }()
+		for range 2 {
+			if got := apply(nudgePlan("dry", "aaa")); len(got) != 1 {
+				t.Errorf("dry run reports %v", got)
+			}
+		}
+		if got := c.postRenderers("dry"); len(got) != 0 {
+			t.Errorf("persisted %v", got)
 		}
 	})
 
 	t.Run("a client-side apply without postRenderers keeps the list", func(t *testing.T) {
 		c.t = t
 		c.apply("kept", "5m", "")
-		must(c.client.Apply(ctx, nudgePlan("kept", "aaa")))
+		apply(nudgePlan("kept", "aaa"))
 		before := c.postRenderers("kept")
 		c.apply("kept", "10m", "") // a real change, so kubectl patches
 		if got, _, _ := unstructured.NestedString(c.get("kept").Object, "spec", "interval"); got != "10m" {
@@ -164,7 +203,7 @@ func TestAgainstAPIServer(t *testing.T) {
 		c.t = t
 		c.apply("own", "5m", ownPostRenderers)
 		before := c.postRenderers("own")
-		if err := c.client.Apply(ctx, nudgePlan("own", "aaa")); !errors.Is(err, ErrConflict) {
+		if _, err := c.client.Apply(ctx, nudgePlan("own", "aaa")); !errors.Is(err, ErrConflict) {
 			t.Fatalf("err = %v, want ErrConflict", err)
 		}
 		if after := c.postRenderers("own"); fmt.Sprint(before) != fmt.Sprint(after) {
@@ -175,9 +214,9 @@ func TestAgainstAPIServer(t *testing.T) {
 	t.Run("a manifest that gains postRenderers takes the list over", func(t *testing.T) {
 		c.t = t
 		c.apply("gains", "5m", "")
-		must(c.client.Apply(ctx, nudgePlan("gains", "aaa")))
+		apply(nudgePlan("gains", "aaa"))
 		c.apply("gains", "5m", ownPostRenderers)
-		if err := c.client.Apply(ctx, nudgePlan("gains", "aaa")); !errors.Is(err, ErrConflict) {
+		if _, err := c.client.Apply(ctx, nudgePlan("gains", "aaa")); !errors.Is(err, ErrConflict) {
 			t.Fatalf("err = %v, want ErrConflict", err)
 		}
 	})
@@ -185,7 +224,7 @@ func TestAgainstAPIServer(t *testing.T) {
 	t.Run("opting out: a JSON patch removes the list", func(t *testing.T) {
 		c.t = t
 		c.apply("optout", "5m", "")
-		must(c.client.Apply(ctx, nudgePlan("optout", "aaa")))
+		apply(nudgePlan("optout", "aaa"))
 		c.kubectl("-n", "default", "patch", "helmrelease", "optout", "--type=json",
 			`-p=[{"op":"remove","path":"/spec/postRenderers"}]`)
 		if got := c.postRenderers("optout"); len(got) != 0 {

@@ -24,6 +24,11 @@ const (
 type Release struct {
 	Ref         inventory.ReleaseRef
 	Annotations map[string]string
+	// Generation is metadata.generation as listed.
+	Generation int64
+	// Digests are the hashes tagnudge's patches on the release already carry,
+	// by "Kind/name".
+	Digests map[string]string
 }
 
 // Enabled reports whether the release opted in.
@@ -60,6 +65,17 @@ type Plan struct {
 	// is atomic, and dropping a workload's patch would remove its annotation
 	// and roll its pods.
 	Skip string
+	// Generation and Previous are the release as it was listed, so that an
+	// apply can tell whether it changed anything.
+	Generation int64
+	Previous   map[string]string
+}
+
+// Change is a hash that an apply changed on one workload. From is empty for a
+// workload that had none, To for one whose patch was removed.
+type Change struct {
+	Workload string // "Kind/name"
+	From, To string
 }
 
 // Build returns one Plan per enabled release that has at least one in-scope
@@ -114,7 +130,7 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 		if len(perWorkload) == 0 && skip == "" {
 			continue
 		}
-		plan := Plan{Release: rel.Ref, Skip: skip}
+		plan := Plan{Release: rel.Ref, Skip: skip, Generation: rel.Generation, Previous: rel.Digests}
 		if skip == "" {
 			ids := make([]string, 0, len(perWorkload))
 			for id := range perWorkload {

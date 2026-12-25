@@ -79,7 +79,9 @@ through containerd's registry config with the `cluster` account. Other clusters
 need a pull secret for the tagnudge image itself.
 
 Metrics: `tagnudge_image_outdated`, `tagnudge_image_tag_digest_since_timestamp_seconds`,
-`tagnudge_image_resolve_failed`, `tagnudge_nudge_total{result}`,
+`tagnudge_image_resolve_failed`, `tagnudge_nudge_total{result}` (every pass,
+no-ops included), `tagnudge_nudge_changes_total` (applies that changed a hash,
+also logged as "tagnudge changed release"; never counted in `--dry-run`),
 `tagnudge_last_sweep_timestamp_seconds`, `tagnudge_sweep_failures_total`,
 `tagnudge_images_tracked`.
 

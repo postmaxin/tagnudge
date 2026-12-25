@@ -68,7 +68,7 @@ func TestApplySendsServerSideApplyWithoutForce(t *testing.T) {
 		got = a.(k8stesting.PatchAction)
 		return true, hr("flux-system", "findster", nil), nil
 	})
-	if err := c.Apply(context.Background(), plan); err != nil {
+	if _, err := c.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
 	if got.GetPatchType() != types.ApplyPatchType || got.GetNamespace() != "flux-system" || got.GetName() != "findster" {
@@ -124,7 +124,7 @@ func TestApplyConflictIsReportedNotForced(t *testing.T) {
 	fc.PrependReactor("patch", "helmreleases", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewApplyConflict(nil, "conflict")
 	})
-	err := c.Apply(context.Background(), plan)
+	_, err := c.Apply(context.Background(), plan)
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("err = %v", err)
 	}
@@ -135,7 +135,7 @@ func TestApplyOtherErrorIsNotConflict(t *testing.T) {
 	fc.PrependReactor("patch", "helmreleases", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "helmreleases"}, "findster")
 	})
-	err := c.Apply(context.Background(), plan)
+	_, err := c.Apply(context.Background(), plan)
 	if err == nil || errors.Is(err, ErrConflict) {
 		t.Fatalf("err = %v", err)
 	}
@@ -187,7 +187,7 @@ func TestApplyDryRun(t *testing.T) {
 		got = a.(k8stesting.PatchActionImpl)
 		return true, hr("flux-system", "findster", nil), nil
 	})
-	if err := c.Apply(context.Background(), plan); err != nil {
+	if _, err := c.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
 	if len(got.PatchOptions.DryRun) != 1 || got.PatchOptions.DryRun[0] != "All" {

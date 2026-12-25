@@ -85,6 +85,8 @@ func main() {
 		OwnRegistry: *ownRegistry,
 		Log:         log,
 		NudgeResult: controller.NewNudgeResult(reg),
+		Changes:     controller.NewChanges(reg),
+		DryRun:      *dryRun,
 	}
 	tracker := &health.Tracker{MaxAge: 3 * *interval}
 
