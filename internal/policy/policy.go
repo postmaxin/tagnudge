@@ -180,7 +180,15 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 func rawInScope(img string, scope []string) bool {
 	for _, p := range scope {
 		p = strings.TrimSuffix(strings.TrimSpace(p), "/")
-		if p != "" && (img == p || strings.HasPrefix(img, p+"/")) {
+		if p == "" {
+			continue
+		}
+		if img == p || strings.HasPrefix(img, p+"/") {
+			return true
+		}
+		// p naming a repository may be followed by a bad tag or digest. A bare
+		// host may not: "reg:5000/x" is another registry than "reg".
+		if strings.Contains(p, "/") && (strings.HasPrefix(img, p+":") || strings.HasPrefix(img, p+"@")) {
 			return true
 		}
 	}
