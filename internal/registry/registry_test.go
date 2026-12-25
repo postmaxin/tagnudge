@@ -115,3 +115,40 @@ func TestDigestThroughMirror(t *testing.T) {
 		t.Errorf("digest = %q, %v; want %s", got, err, want)
 	}
 }
+
+// A multi-arch tag resolves to the index digest, not to a platform manifest's.
+func TestRemoteDigestOfIndexIsTheIndexDigest(t *testing.T) {
+	srv := httptest.NewServer(ggcrreg.New())
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	idx, err := random.Index(256, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := host + "/test/multi:meky"
+	tag, err := name.NewTag(ref, name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteIndex(tag, idx); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := idx.Digest()
+
+	got, err := (&Remote{Insecure: map[string]bool{host: true}}).Digest(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want.String() {
+		t.Errorf("digest = %s, want the index digest %s", got, want)
+	}
+	m, err := idx.IndexManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range m.Manifests {
+		if got == child.Digest.String() {
+			t.Errorf("got a platform manifest digest %s", got)
+		}
+	}
+}
