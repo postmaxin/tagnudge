@@ -83,7 +83,7 @@ Metrics: `tagnudge_image_outdated`, `tagnudge_image_tag_digest_since_timestamp_s
 `tagnudge_last_sweep_timestamp_seconds`, `tagnudge_sweep_failures_total`,
 `tagnudge_images_tracked`.
 
-Notes: an image counts as outdated when the digest its pods report differs from
+Notes: an image counts as outdated when a digest any of its pods reports differs from
 the tag's manifest digest (the index digest for multi-arch tags, which is what
 containerd records for tag pulls; verify on a real node before trusting the
 alert). When they differ, both manifests are fetched and compared: a push that

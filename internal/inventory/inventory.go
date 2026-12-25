@@ -4,6 +4,7 @@ package inventory
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -33,9 +34,10 @@ type Workload struct {
 	Images []string
 	// Release is the owning HelmRelease, nil for workloads not installed by one.
 	Release *ReleaseRef
-	// Running maps image (as written) to the digest the workload's pods
-	// report running ("sha256:..."). Images with no running pod are absent.
-	Running map[string]string
+	// Running maps image (as written) to the distinct digests the workload's
+	// pods report running ("sha256:..."), sorted. Images with no running pod
+	// are absent.
+	Running map[string][]string
 }
 
 // ID is "namespace/Kind/name".
@@ -150,11 +152,10 @@ func (k *Kube) podsByOwner(ctx context.Context) (map[owner][]corev1.Pod, error) 
 	return out, nil
 }
 
-// running collects, per image as written in the template, the digest the
-// workload's pods report. If the pods disagree (mid-rollout) the first digest
-// in pod-name order is used, which is stable between sweeps.
-func running(pods []corev1.Pod, tpl corev1.PodSpec) map[string]string {
-	out := map[string]string{}
+// running collects, per image as written in the template, every distinct digest
+// the workload's pods report, so one current replica cannot hide a stale one.
+func running(pods []corev1.Pod, tpl corev1.PodSpec) map[string][]string {
+	out := map[string][]string{}
 	want := map[string]string{} // container name -> image from the template
 	for _, cs := range [][]corev1.Container{tpl.InitContainers, tpl.Containers} {
 		for _, c := range cs {
@@ -178,13 +179,13 @@ func running(pods []corev1.Pod, tpl corev1.PodSpec) map[string]string {
 			if !ok || declared[st.Name] != img {
 				continue
 			}
-			if _, done := out[img]; done {
-				continue
-			}
-			if d := digestOf(st.ImageID); d != "" {
-				out[img] = d
+			if d := digestOf(st.ImageID); d != "" && !slices.Contains(out[img], d) {
+				out[img] = append(out[img], d)
 			}
 		}
+	}
+	for _, digests := range out {
+		slices.Sort(digests)
 	}
 	return out
 }

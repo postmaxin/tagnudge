@@ -4,6 +4,7 @@ package sweep
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,10 +21,12 @@ type ImageStatus struct {
 	Ref   imageref.Ref
 	// Digest is what the tag points at now. Empty if it could not be resolved.
 	Digest string
-	// Running is the digest the workload's pods report; empty if unknown.
-	Running string
-	// Outdated is true when both digests are known and differ in content: a
-	// resolver that can compare them may find the images are the same.
+	// Running is the distinct digests the workload's pods report; empty if
+	// unknown.
+	Running []string
+	// Outdated is true when any running digest differs from Digest in
+	// content: a resolver that can compare them may find the images are the
+	// same.
 	Outdated bool
 	// Since is when this sweeper first saw the tag at Digest. A tag first seen
 	// at startup reports the startup time, so it undercounts after a restart.
@@ -174,7 +177,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (Snapshot, error) {
 		if d, ok := snap.Resolved[it.ref.Key()]; ok {
 			st.Digest = d
 			st.Since = s.seen[it.ref.Key()].since
-			st.Outdated = st.Running != "" && st.Running != d
+			st.Outdated = slices.ContainsFunc(st.Running, func(r string) bool { return r != d })
 		} else {
 			st.Err = snap.Failed[it.ref.Key()]
 		}
@@ -206,8 +209,10 @@ func (s *Sweeper) compare(ctx context.Context, snap *Snapshot, live map[string]b
 	}
 	todo := map[comparison]bool{}
 	for _, st := range snap.Statuses {
-		if st.Outdated {
-			q := comparison{st.Ref.Key(), st.Running, st.Digest}
+		if !st.Outdated {
+			continue
+		}
+		for _, q := range comparisons(st) {
 			if _, done := s.same[q]; !done {
 				todo[q] = true
 			}
@@ -236,8 +241,19 @@ func (s *Sweeper) compare(ctx context.Context, snap *Snapshot, live map[string]b
 	wg.Wait()
 	for i := range snap.Statuses {
 		st := &snap.Statuses[i]
-		if st.Outdated && s.same[comparison{st.Ref.Key(), st.Running, st.Digest}] {
-			st.Outdated = false
+		if st.Outdated {
+			st.Outdated = slices.ContainsFunc(comparisons(*st), func(q comparison) bool { return !s.same[q] })
 		}
 	}
+}
+
+// comparisons lists the running digests of st that are not the tag's digest.
+func comparisons(st ImageStatus) []comparison {
+	var out []comparison
+	for _, r := range st.Running {
+		if r != st.Digest {
+			out = append(out, comparison{st.Ref.Key(), r, st.Digest})
+		}
+	}
+	return out
 }

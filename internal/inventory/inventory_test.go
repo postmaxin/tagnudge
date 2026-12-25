@@ -2,6 +2,7 @@ package inventory
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -82,11 +83,11 @@ func TestList(t *testing.T) {
 	if want := []string{"busybox", "oci.crackerjack.net/findster/api:meky"}; len(api.Images) != 2 || api.Images[0] != want[0] || api.Images[1] != want[1] {
 		t.Errorf("images = %v (init and container duplicates must collapse)", api.Images)
 	}
-	if d := api.Running["oci.crackerjack.net/findster/api:meky"]; d != "sha256:aa" {
-		t.Errorf("running = %q, want first pod by name (sha256:aa)", d)
+	if d := api.Running["oci.crackerjack.net/findster/api:meky"]; !slices.Equal(d, []string{"sha256:aa", "sha256:cc"}) {
+		t.Errorf("running = %v, want both replicas' digests", d)
 	}
-	if d := api.Running["busybox"]; d != "sha256:bb" {
-		t.Errorf("busybox running = %q", d)
+	if d := api.Running["busybox"]; !slices.Equal(d, []string{"sha256:bb"}) {
+		t.Errorf("busybox running = %v", d)
 	}
 	if got[0].Release != nil {
 		t.Errorf("sts has no release, got %v", got[0].Release)
@@ -132,8 +133,8 @@ func TestRunningIgnoresTerminalAndStalePods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := got[0].Running["reg/api:new"]; d != "sha256:current" {
-		t.Errorf("running = %q, want sha256:current", d)
+	if d := got[0].Running["reg/api:new"]; !slices.Equal(d, []string{"sha256:current"}) {
+		t.Errorf("running = %v, want sha256:current", d)
 	}
 }
 
@@ -178,7 +179,7 @@ func TestRunningFollowsOwnerReferencesNotSelectors(t *testing.T) {
 	}
 	for _, w := range got {
 		want := map[string]string{"Deployment": "sha256:dep", "StatefulSet": "sha256:sts", "DaemonSet": "sha256:ds"}[w.Kind]
-		if d := w.Running["reg/api:meky"]; d != want {
+		if d := w.Running["reg/api:meky"]; !slices.Equal(d, []string{want}) {
 			t.Errorf("%s running = %q, want %q", w.ID(), d, want)
 		}
 	}

@@ -43,7 +43,7 @@ const (
 func fixture() ([]inventory.Workload, *fakeResolver) {
 	ws := []inventory.Workload{
 		{Namespace: "a", Kind: "Deployment", Name: "x", Images: []string{"oci.crackerjack.net/findster/api:meky", "redis:7"},
-			Running: map[string]string{"oci.crackerjack.net/findster/api:meky": "sha256:old", "redis:7": "sha256:r1"}},
+			Running: map[string][]string{"oci.crackerjack.net/findster/api:meky": {"sha256:old"}, "redis:7": {"sha256:r1"}}},
 		{Namespace: "b", Kind: "DaemonSet", Name: "y", Images: []string{"oci.crackerjack.net/findster/api:meky",
 			"ghcr.io/x/y@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
 	}
@@ -236,5 +236,21 @@ func TestSameContentIsNotOutdatedAndIsRemembered(t *testing.T) {
 	}
 	if c.asked != 2 {
 		t.Errorf("asked %d times, want 2", c.asked)
+	}
+}
+
+// A current replica must not hide a stale one.
+func TestAnyStaleReplicaMakesTheImageOutdated(t *testing.T) {
+	ws, res := fixture()
+	ws[0].Running["redis:7"] = []string{"sha256:r1", "sha256:r2"}
+	s := &Sweeper{Lister: &fakeLister{ws}, Resolver: res}
+	snap, err := s.Sweep(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range snap.Statuses {
+		if st.Image == "redis:7" && !st.Outdated {
+			t.Errorf("one stale replica: %+v", st)
+		}
 	}
 }
