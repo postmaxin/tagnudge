@@ -12,9 +12,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// From helm-controller v1.6.4 (Apache-2.0), config/crd/bases. That is the CRD
-// meky has: its flux2 chart 2.19.1 installs it, though the controller image is
-// pinned to a newer version.
+// From helm-controller v1.6.4 (Apache-2.0), config/crd/bases.
 //
 //go:embed testdata/helmreleases-crd.yaml
 var helmReleaseCRD []byte

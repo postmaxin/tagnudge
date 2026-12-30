@@ -137,7 +137,7 @@ func TestServiceMonitorFindsService(t *testing.T) {
 		t.Fatal("Service or ServiceMonitor missing")
 	}
 	if sm.GetLabels()["release"] != "prometheus" {
-		t.Error("meky's Prometheus ignores a ServiceMonitor without release=prometheus")
+		t.Error("kube-prometheus-stack by default ignores a ServiceMonitor without its release label")
 	}
 	sel, _, _ := unstructured.NestedStringMap(sm.Object, "spec", "selector", "matchLabels")
 	if len(sel) == 0 || sm.GetNamespace() != svc.GetNamespace() {

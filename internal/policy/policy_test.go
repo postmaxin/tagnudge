@@ -9,11 +9,11 @@ import (
 	"github.com/postmaxin/tagnudge/internal/sweep"
 )
 
-const own = "oci.crackerjack.net"
+const own = "registry.example.com"
 
 var (
-	relA = inventory.ReleaseRef{Namespace: "flux-system", Name: "findster"}
-	relB = inventory.ReleaseRef{Namespace: "flux-system", Name: "authentik"}
+	relA = inventory.ReleaseRef{Namespace: "flux-system", Name: "shop"}
+	relB = inventory.ReleaseRef{Namespace: "flux-system", Name: "blog"}
 )
 
 func st(ref inventory.ReleaseRef, kind, name, image, digest string) sweep.ImageStatus {
@@ -46,7 +46,7 @@ func enabled(ref inventory.ReleaseRef, extra string) Release {
 }
 
 func TestNotOptedInIsNeverPlanned(t *testing.T) {
-	snap := snapOf(st(relB, "Deployment", "server", own+"/x:meky", "sha256:1"))
+	snap := snapOf(st(relB, "Deployment", "server", own+"/x:main", "sha256:1"))
 	for _, ann := range []map[string]string{nil, {EnabledAnnotation: "false"}, {EnabledAnnotation: "yes"}, {ExtraAnnotation: own}} {
 		if plans := Build(snap, []Release{{Ref: relB, Annotations: ann}}, own); len(plans) != 0 {
 			t.Errorf("annotations %v planned: %+v", ann, plans)
@@ -56,7 +56,7 @@ func TestNotOptedInIsNeverPlanned(t *testing.T) {
 
 func TestOnlyOwnRegistryByDefault(t *testing.T) {
 	snap := snapOf(
-		st(relA, "Deployment", "api", own+"/findster/api:meky", "sha256:1"),
+		st(relA, "Deployment", "api", own+"/shop/api:main", "sha256:1"),
 		st(relA, "Deployment", "api", "redis:7", "sha256:2"),
 		st(relA, "Deployment", "cache", "redis:7", "sha256:2"),
 	)
@@ -69,7 +69,7 @@ func TestOnlyOwnRegistryByDefault(t *testing.T) {
 func TestDigestsOnlyChangeWithInScopeDigests(t *testing.T) {
 	build := func(own1, redis string) string {
 		snap := snapOf(
-			st(relA, "Deployment", "api", own+"/findster/api:meky", own1),
+			st(relA, "Deployment", "api", own+"/shop/api:main", own1),
 			st(relA, "Deployment", "api", "redis:7", redis),
 		)
 		return Build(snap, []Release{enabled(relA, "")}, own)[0].Workloads[0].Digests
@@ -98,9 +98,9 @@ func TestExtraImagesAnnotation(t *testing.T) {
 }
 
 func TestUnresolvedInScopeImageSkipsWholeRelease(t *testing.T) {
-	bad := st(relA, "Deployment", "api", own+"/findster/api:meky", "")
+	bad := st(relA, "Deployment", "api", own+"/shop/api:main", "")
 	bad.Err = errors.New("timeout")
-	snap := snapOf(bad, st(relA, "Deployment", "web", own+"/findster/web:meky", "sha256:9"))
+	snap := snapOf(bad, st(relA, "Deployment", "web", own+"/shop/web:main", "sha256:9"))
 	plans := Build(snap, []Release{enabled(relA, "")}, own)
 	if len(plans) != 1 || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
 		t.Fatalf("plans = %+v", plans)
@@ -110,7 +110,7 @@ func TestUnresolvedInScopeImageSkipsWholeRelease(t *testing.T) {
 func TestUnresolvedOutOfScopeImageDoesNotBlock(t *testing.T) {
 	bad := st(relA, "Deployment", "api", "redis:7", "")
 	bad.Err = errors.New("timeout")
-	snap := snapOf(bad, st(relA, "Deployment", "api", own+"/findster/api:meky", "sha256:1"))
+	snap := snapOf(bad, st(relA, "Deployment", "api", own+"/shop/api:main", "sha256:1"))
 	plans := Build(snap, []Release{enabled(relA, "")}, own)
 	if len(plans) != 1 || plans[0].Skip != "" {
 		t.Fatalf("plans = %+v", plans)
@@ -119,8 +119,8 @@ func TestUnresolvedOutOfScopeImageDoesNotBlock(t *testing.T) {
 
 func TestPlansAreSortedAndNoInScopeMeansNoPlan(t *testing.T) {
 	snap := snapOf(
-		st(relA, "Deployment", "api", own+"/a:meky", "sha256:1"),
-		st(relB, "Deployment", "srv", own+"/b:meky", "sha256:2"),
+		st(relA, "Deployment", "api", own+"/a:main", "sha256:1"),
+		st(relB, "Deployment", "srv", own+"/b:main", "sha256:2"),
 	)
 	plans := Build(snap, []Release{enabled(relA, ""), enabled(relB, "")}, own)
 	if len(plans) != 2 || plans[0].Release != relB || plans[1].Release != relA {
@@ -133,7 +133,7 @@ func TestPlansAreSortedAndNoInScopeMeansNoPlan(t *testing.T) {
 }
 
 func TestSameNameInTwoNamespacesSkipsRelease(t *testing.T) {
-	a := st(relA, "Deployment", "api", own+"/a:meky", "sha256:1")
+	a := st(relA, "Deployment", "api", own+"/a:main", "sha256:1")
 	b := st(relA, "Deployment", "api", "redis:7", "sha256:2")
 	b.Workload.Namespace = "other"
 	plans := Build(snapOf(a, b), []Release{enabled(relA, "")}, own)
@@ -146,21 +146,21 @@ func TestSameDigestUnderADifferentTagKeepsTheValue(t *testing.T) {
 	build := func(image string) string {
 		return Build(snapOf(st(relA, "Deployment", "api", image, "sha256:1")), []Release{enabled(relA, "")}, own)[0].Workloads[0].Digests
 	}
-	if build(own+"/api:meky") != build(own+"/api:stable") {
+	if build(own+"/api:main") != build(own+"/api:stable") {
 		t.Error("retagging to the same digest must not change the value (it would roll pods)")
 	}
 }
 
 func TestUnparseableInScopeImageSkipsRelease(t *testing.T) {
-	snap := snapOf(st(relA, "Deployment", "web", own+"/findster/web:meky", "sha256:9"))
-	snap.Workloads[0].Images = []string{own + "/findster/web:meky", own + "/Bad Image!"}
+	snap := snapOf(st(relA, "Deployment", "web", own+"/shop/web:main", "sha256:9"))
+	snap.Workloads[0].Images = []string{own + "/shop/web:main", own + "/Bad Image!"}
 	snap.ParseFailed = map[string]error{own + "/Bad Image!": errors.New("bad")}
 	plans := Build(snap, []Release{enabled(relA, "")}, own)
 	if len(plans) != 1 || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
 		t.Fatalf("plans = %+v", plans)
 	}
 	// Out of scope: does not block.
-	snap.Workloads[0].Images = []string{own + "/findster/web:meky", "Not A Ref!"}
+	snap.Workloads[0].Images = []string{own + "/shop/web:main", "Not A Ref!"}
 	snap.ParseFailed = map[string]error{"Not A Ref!": errors.New("bad")}
 	if plans := Build(snap, []Release{enabled(relA, "")}, own); len(plans) != 1 || plans[0].Skip != "" {
 		t.Fatalf("out-of-scope parse failure blocked: %+v", plans)
@@ -168,13 +168,13 @@ func TestUnparseableInScopeImageSkipsRelease(t *testing.T) {
 }
 
 func TestMalformedReferenceUnderARepositoryPrefixIsInScope(t *testing.T) {
-	scope := []string{"oci.crackerjack.net", "ghcr.io/team/api"}
+	scope := []string{"registry.example.com", "ghcr.io/team/api"}
 	for img, want := range map[string]bool{
 		"ghcr.io/team/api:bad tag":      true,
 		"ghcr.io/team/api@sha256:short": true,
 		"ghcr.io/team/api/sub:bad tag":  true,
 		"ghcr.io/team/api-worker:bad t": false,
-		"oci.crackerjack.net:x/a":       false,
+		"registry.example.com:x/a":      false,
 	} {
 		if got := rawInScope(img, scope); got != want {
 			t.Errorf("rawInScope(%q) = %v", img, got)

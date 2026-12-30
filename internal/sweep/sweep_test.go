@@ -36,18 +36,18 @@ func (f *fakeResolver) Digest(_ context.Context, ref string) (string, error) {
 }
 
 const (
-	ours = "oci.crackerjack.net/findster/api"
+	ours = "registry.example.com/shop/api"
 	hub  = "index.docker.io/library/redis"
 )
 
 func fixture() ([]inventory.Workload, *fakeResolver) {
 	ws := []inventory.Workload{
-		{Namespace: "a", Kind: "Deployment", Name: "x", Images: []string{"oci.crackerjack.net/findster/api:meky", "redis:7"},
-			Running: map[string][]string{"oci.crackerjack.net/findster/api:meky": {"sha256:old"}, "redis:7": {"sha256:r1"}}},
-		{Namespace: "b", Kind: "DaemonSet", Name: "y", Images: []string{"oci.crackerjack.net/findster/api:meky",
+		{Namespace: "a", Kind: "Deployment", Name: "x", Images: []string{"registry.example.com/shop/api:main", "redis:7"},
+			Running: map[string][]string{"registry.example.com/shop/api:main": {"sha256:old"}, "redis:7": {"sha256:r1"}}},
+		{Namespace: "b", Kind: "DaemonSet", Name: "y", Images: []string{"registry.example.com/shop/api:main",
 			"ghcr.io/x/y@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
 	}
-	res := &fakeResolver{digest: map[string]string{ours + ":meky": "sha256:new", hub + ":7": "sha256:r1"}}
+	res := &fakeResolver{digest: map[string]string{ours + ":main": "sha256:new", hub + ":7": "sha256:r1"}}
 	return ws, res
 }
 
@@ -58,7 +58,7 @@ func TestSweepResolvesOncePerTagAndFlagsOutdated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.calls[ours+":meky"] != 1 || res.calls[hub+":7"] != 1 || len(res.calls) != 2 {
+	if res.calls[ours+":main"] != 1 || res.calls[hub+":7"] != 1 || len(res.calls) != 2 {
 		t.Errorf("calls = %v (digest-pinned image must be skipped, shared tag resolved once)", res.calls)
 	}
 	if len(snap.Statuses) != 3 {
@@ -68,13 +68,13 @@ func TestSweepResolvesOncePerTagAndFlagsOutdated(t *testing.T) {
 	for _, st := range snap.Statuses {
 		byKey[st.Workload.ID()+" "+st.Image] = st
 	}
-	if st := byKey["a/Deployment/x oci.crackerjack.net/findster/api:meky"]; !st.Outdated || st.Digest != "sha256:new" {
+	if st := byKey["a/Deployment/x registry.example.com/shop/api:main"]; !st.Outdated || st.Digest != "sha256:new" {
 		t.Errorf("ours should be outdated: %+v", st)
 	}
 	if st := byKey["a/Deployment/x redis:7"]; st.Outdated {
 		t.Errorf("redis matches: %+v", st)
 	}
-	if st := byKey["b/DaemonSet/y oci.crackerjack.net/findster/api:meky"]; st.Outdated {
+	if st := byKey["b/DaemonSet/y registry.example.com/shop/api:main"]; st.Outdated {
 		t.Errorf("no running digest means not outdated: %+v", st)
 	}
 }
@@ -87,7 +87,7 @@ func TestSweepResolveFailureIsPerTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Failed[hub+":7"] == nil || snap.Resolved[ours+":meky"] == "" {
+	if snap.Failed[hub+":7"] == nil || snap.Resolved[ours+":main"] == "" {
 		t.Fatalf("failed=%v resolved=%v", snap.Failed, snap.Resolved)
 	}
 	for _, st := range snap.Statuses {
@@ -170,8 +170,8 @@ func (h *hangResolver) Digest(ctx context.Context, ref string) (string, error) {
 
 func TestHungRegistryBecomesPerTagFailure(t *testing.T) {
 	ws := []inventory.Workload{{Namespace: "a", Kind: "Deployment", Name: "x",
-		Images: []string{"oci.crackerjack.net/findster/api:meky", "ghcr.io/x/y:1"}}}
-	res := &hangResolver{fakeResolver{digest: map[string]string{ours + ":meky": "sha256:new"}}}
+		Images: []string{"registry.example.com/shop/api:main", "ghcr.io/x/y:1"}}}
+	res := &hangResolver{fakeResolver{digest: map[string]string{ours + ":main": "sha256:new"}}}
 	s := &Sweeper{Lister: &fakeLister{ws}, Resolver: res, ResolveTimeout: 50 * time.Millisecond}
 
 	// The outer deadline is far longer than the per-tag timeout.
@@ -185,7 +185,7 @@ func TestHungRegistryBecomesPerTagFailure(t *testing.T) {
 	if time.Since(start) > 5*time.Second {
 		t.Errorf("sweep took %v", time.Since(start))
 	}
-	if snap.Resolved[ours+":meky"] != "sha256:new" || snap.Failed["ghcr.io/x/y:1"] == nil {
+	if snap.Resolved[ours+":main"] != "sha256:new" || snap.Failed["ghcr.io/x/y:1"] == nil {
 		t.Errorf("resolved=%v failed=%v", snap.Resolved, snap.Failed)
 	}
 }
@@ -215,7 +215,7 @@ func TestSameContentIsNotOutdatedAndIsRemembered(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, st := range snap.Statuses {
-			if st.Workload.Name == "x" && st.Ref.Tag == "meky" {
+			if st.Workload.Name == "x" && st.Ref.Tag == "main" {
 				return st.Outdated
 			}
 		}

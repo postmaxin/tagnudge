@@ -54,7 +54,7 @@ func TestReleases(t *testing.T) {
 }
 
 var plan = policy.Plan{
-	Release: inventory.ReleaseRef{Namespace: "flux-system", Name: "findster"},
+	Release: inventory.ReleaseRef{Namespace: "flux-system", Name: "shop"},
 	Workloads: []policy.WorkloadNudge{
 		{Kind: "Deployment", Name: "api", Digests: "abc123"},
 		{Kind: "StatefulSet", Name: "db", Digests: "def456"},
@@ -62,16 +62,16 @@ var plan = policy.Plan{
 }
 
 func TestApplySendsServerSideApplyWithoutForce(t *testing.T) {
-	c, fc := newClient(hr("flux-system", "findster", nil))
+	c, fc := newClient(hr("flux-system", "shop", nil))
 	var got k8stesting.PatchAction
 	fc.PrependReactor("patch", "helmreleases", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		got = a.(k8stesting.PatchAction)
-		return true, hr("flux-system", "findster", nil), nil
+		return true, hr("flux-system", "shop", nil), nil
 	})
 	if _, err := c.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
-	if got.GetPatchType() != types.ApplyPatchType || got.GetNamespace() != "flux-system" || got.GetName() != "findster" {
+	if got.GetPatchType() != types.ApplyPatchType || got.GetNamespace() != "flux-system" || got.GetName() != "shop" {
 		t.Fatalf("action = %v %v/%v", got.GetPatchType(), got.GetNamespace(), got.GetName())
 	}
 	po := got.(k8stesting.PatchActionImpl).PatchOptions
@@ -133,7 +133,7 @@ func TestApplyConflictIsReportedNotForced(t *testing.T) {
 func TestApplyOtherErrorIsNotConflict(t *testing.T) {
 	c, fc := newClient()
 	fc.PrependReactor("patch", "helmreleases", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "helmreleases"}, "findster")
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "helmreleases"}, "shop")
 	})
 	_, err := c.Apply(context.Background(), plan)
 	if err == nil || errors.Is(err, ErrConflict) {
@@ -185,7 +185,7 @@ func TestApplyDryRun(t *testing.T) {
 	var got k8stesting.PatchActionImpl
 	fc.PrependReactor("patch", "helmreleases", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		got = a.(k8stesting.PatchActionImpl)
-		return true, hr("flux-system", "findster", nil), nil
+		return true, hr("flux-system", "shop", nil), nil
 	})
 	if _, err := c.Apply(context.Background(), plan); err != nil {
 		t.Fatal(err)
