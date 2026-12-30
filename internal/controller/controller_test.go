@@ -57,7 +57,6 @@ func setup(ws []inventory.Workload, res resolver, rel *releases) (*Controller, *
 		Sweeper:     &sweep.Sweeper{Lister: &lister{ws: ws}, Resolver: res},
 		Metrics:     metrics.New(reg),
 		Releases:    rel,
-		OwnRegistry: "oci.crackerjack.net",
 		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NudgeResult: nr,
 	}, nr
@@ -75,19 +74,19 @@ func optIn(name string) policy.Release {
 
 func TestRunNudgesOnlyOptedInReleasesAndReportsAll(t *testing.T) {
 	ws := []inventory.Workload{
-		wl("api", "findster", "oci.crackerjack.net/findster/api:meky"),
-		wl("server", "authentik", "ghcr.io/goauthentik/server:2025.1"),
+		wl("api", "shop", "registry.example.com/shop/api:main"),
+		wl("server", "blog", "ghcr.io/example/server:1.2"),
 	}
-	res := resolver{"oci.crackerjack.net/findster/api:meky": "sha256:1", "ghcr.io/goauthentik/server:2025.1": "sha256:2"}
-	rel := &releases{list: []policy.Release{optIn("findster"), {Ref: inventory.ReleaseRef{Namespace: "flux-system", Name: "authentik"}}}}
+	res := resolver{"registry.example.com/shop/api:main": "sha256:1", "ghcr.io/example/server:1.2": "sha256:2"}
+	rel := &releases{list: []policy.Release{optIn("shop"), {Ref: inventory.ReleaseRef{Namespace: "flux-system", Name: "blog"}}}}
 	c, nr := setup(ws, res, rel)
 	if err := c.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(rel.applied) != 1 || rel.applied[0].Release.Name != "findster" {
+	if len(rel.applied) != 1 || rel.applied[0].Release.Name != "shop" {
 		t.Fatalf("applied = %+v", rel.applied)
 	}
-	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "findster", "applied")); got != 1 {
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "shop", "applied")); got != 1 {
 		t.Errorf("applied counter = %v", got)
 	}
 	// Non-opted-in release still shows up in the staleness metrics.
@@ -97,9 +96,9 @@ func TestRunNudgesOnlyOptedInReleasesAndReportsAll(t *testing.T) {
 }
 
 func TestRunReassertsEverySweepWithStableValue(t *testing.T) {
-	ws := []inventory.Workload{wl("api", "findster", "oci.crackerjack.net/findster/api:meky")}
-	rel := &releases{list: []policy.Release{optIn("findster")}}
-	c, _ := setup(ws, resolver{"oci.crackerjack.net/findster/api:meky": "sha256:1"}, rel)
+	ws := []inventory.Workload{wl("api", "shop", "registry.example.com/shop/api:main")}
+	rel := &releases{list: []policy.Release{optIn("shop")}}
+	c, _ := setup(ws, resolver{"registry.example.com/shop/api:main": "sha256:1"}, rel)
 	for i := 0; i < 3; i++ {
 		if err := c.Run(context.Background()); err != nil {
 			t.Fatal(err)
@@ -115,11 +114,11 @@ func TestRunReassertsEverySweepWithStableValue(t *testing.T) {
 
 func TestRunConflictAndErrorAreCountedNotFatal(t *testing.T) {
 	ws := []inventory.Workload{
-		wl("a", "one", "oci.crackerjack.net/a:meky"),
-		wl("b", "two", "oci.crackerjack.net/b:meky"),
-		wl("c", "three", "oci.crackerjack.net/c:meky"),
+		wl("a", "one", "registry.example.com/a:main"),
+		wl("b", "two", "registry.example.com/b:main"),
+		wl("c", "three", "registry.example.com/c:main"),
 	}
-	res := resolver{"oci.crackerjack.net/a:meky": "sha256:1", "oci.crackerjack.net/b:meky": "sha256:2"}
+	res := resolver{"registry.example.com/a:main": "sha256:1", "registry.example.com/b:main": "sha256:2"}
 	rel := &releases{
 		list:     []policy.Release{optIn("one"), optIn("two"), optIn("three")},
 		applyErr: map[string]error{"one": nudge.ErrConflict, "two": errors.New("boom")},
@@ -149,9 +148,9 @@ func TestRunSweepFailureIsReturned(t *testing.T) {
 }
 
 func TestRunCountsOnlyRealChanges(t *testing.T) {
-	ws := []inventory.Workload{wl("api", "findster", "oci.crackerjack.net/findster/api:meky")}
-	rel := &releases{list: []policy.Release{optIn("findster")}}
-	c, nr := setup(ws, resolver{"oci.crackerjack.net/findster/api:meky": "sha256:1"}, rel)
+	ws := []inventory.Workload{wl("api", "shop", "registry.example.com/shop/api:main")}
+	rel := &releases{list: []policy.Release{optIn("shop")}}
+	c, nr := setup(ws, resolver{"registry.example.com/shop/api:main": "sha256:1"}, rel)
 	c.Changes = NewChanges(prometheus.NewRegistry())
 	var logs strings.Builder
 	c.Log = slog.New(slog.NewTextHandler(&logs, nil))
@@ -161,7 +160,7 @@ func TestRunCountsOnlyRealChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	changed := func() float64 { return testutil.ToFloat64(c.Changes.WithLabelValues("flux-system", "findster")) }
+	changed := func() float64 { return testutil.ToFloat64(c.Changes.WithLabelValues("flux-system", "shop")) }
 
 	rel.changes = []policy.Change{{Workload: "Deployment/api", From: "aaa", To: "bbb"}}
 	run()
@@ -170,10 +169,10 @@ func TestRunCountsOnlyRealChanges(t *testing.T) {
 	if got := changed(); got != 1 {
 		t.Errorf("changes = %v after one change and one no-op", got)
 	}
-	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "findster", "applied")); got != 2 {
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "shop", "applied")); got != 2 {
 		t.Errorf("applied = %v", got)
 	}
-	want := `msg="tagnudge changed release" release=flux-system/findster workload=Deployment/api from=aaa to=bbb`
+	want := `msg="tagnudge changed release" release=flux-system/shop workload=Deployment/api from=aaa to=bbb`
 	if !strings.Contains(logs.String(), want) {
 		t.Errorf("logs = %s", logs.String())
 	}
@@ -191,14 +190,17 @@ func TestRunCountsOnlyRealChanges(t *testing.T) {
 }
 
 func TestRunSkipsAReleaseThatMayNotPullTheNewImage(t *testing.T) {
-	const own, hub = "oci.crackerjack.net/findster/api:meky", "redis:7"
-	w := wl("api", "findster", own)
+	const own, hub = "registry.example.com/shop/api:main", "redis:7"
+	w := wl("api", "shop", own)
 	w.Images = append(w.Images, hub)
 	res := resolver{own: "sha256:1", "index.docker.io/library/redis:7": "sha256:2"}
 
+	narrowed := optIn("shop")
+	narrowed.Annotations[policy.ImagesAnnotation] = "registry.example.com"
+
 	// An out-of-scope image may be cached; it never triggers a nudge.
 	w.NotAlwaysPulled = map[string]bool{hub: true}
-	rel := &releases{list: []policy.Release{optIn("findster")}}
+	rel := &releases{list: []policy.Release{narrowed}}
 	c, _ := setup([]inventory.Workload{w}, res, rel)
 	if err := c.Run(context.Background()); err != nil {
 		t.Fatal(err)
@@ -218,10 +220,33 @@ func TestRunSkipsAReleaseThatMayNotPullTheNewImage(t *testing.T) {
 	if len(rel.applied) != 0 {
 		t.Errorf("applied = %+v", rel.applied)
 	}
-	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "findster", "skipped_pull_policy")); got != 1 {
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "shop", "skipped_pull_policy")); got != 1 {
 		t.Errorf("skipped_pull_policy = %v", got)
 	}
-	if !strings.Contains(logs.String(), "imagePullPolicy: Always") || !strings.Contains(logs.String(), own) {
+	if !strings.Contains(logs.String(), "imagePullPolicy: Always") || !strings.Contains(logs.String(), own) ||
+		!strings.Contains(logs.String(), policy.ImagesAnnotation) {
+		t.Errorf("logs = %s", logs.String())
+	}
+}
+
+func TestRunReportsABlankImagesAnnotation(t *testing.T) {
+	const img = "registry.example.com/shop/api:main"
+	blank := optIn("shop")
+	blank.Annotations[policy.ImagesAnnotation] = " , "
+	rel := &releases{list: []policy.Release{blank}}
+	c, nr := setup([]inventory.Workload{wl("api", "shop", img)}, resolver{img: "sha256:1"}, rel)
+	var logs strings.Builder
+	c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.applied) != 0 {
+		t.Errorf("applied = %+v", rel.applied)
+	}
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "shop", "skipped_no_images")); got != 1 {
+		t.Errorf("skipped_no_images = %v", got)
+	}
+	if !strings.Contains(logs.String(), policy.ImagesAnnotation) {
 		t.Errorf("logs = %s", logs.String())
 	}
 }

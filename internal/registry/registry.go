@@ -34,7 +34,7 @@ type Remote struct {
 	Insecure map[string]bool
 	Keychain authn.Keychain
 	// Mirror is a registry that serves other registries' repositories as
-	// <Mirror>/<upstream-host>/<path> (zot's on-demand sync). Empty means no
+	// <Mirror>/<upstream-host>/<path> (a pull-through cache). Empty means no
 	// mirror.
 	Mirror string
 	// Mirrored names the upstream hosts served by Mirror ("docker.io",

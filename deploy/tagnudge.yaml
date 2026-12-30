@@ -1,4 +1,4 @@
-# Example manifests for the meky cluster. Not applied by this repo.
+# Example manifests. Read and adjust them before applying.
 # Apply admission-policy.yaml first: the patch right granted below is only
 # narrow because of it.
 apiVersion: v1
@@ -65,15 +65,14 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: tagnudge
-          image: oci.crackerjack.net/tagnudge:meky
+          # Build the image with the Dockerfile, push it to your registry, and
+          # set it here.
+          image: ghcr.io/postmaxin/tagnudge:VERSION
           # Start with --dry-run, check the logs and metrics, then remove it.
           # Never remove it on a cluster without admission-policy.yaml.
           args: ["--dry-run"]
           env:
-            # zot allows no anonymous reads; go-containerregistry's default
-            # keychain reads $DOCKER_CONFIG/config.json. Create the Secret
-            # with deploy/registry-config.py (see README); it holds the
-            # read-only "cluster" account for oci.crackerjack.net.
+            # Registry credentials are read from $DOCKER_CONFIG/config.json.
             - {name: DOCKER_CONFIG, value: /registry}
           ports:
             - {name: http, containerPort: 8080}
@@ -91,9 +90,14 @@ spec:
             requests: {cpu: 10m, memory: 32Mi}
             limits: {memory: 128Mi}
       volumes:
+        # Only needed for private registries (docs/registry.md). Without the
+        # Secret the directory is empty and lookups are anonymous.
         - name: registry
           secret:
             secretName: tagnudge-registry
+            optional: true
+            items:
+              - {key: .dockerconfigjson, path: config.json}
 ---
 apiVersion: v1
 kind: Service
@@ -113,8 +117,9 @@ metadata:
   namespace: tagnudge
   labels:
     app: tagnudge
-    # Required on meky: its Prometheus only adopts ServiceMonitors that carry
-    # its Helm release label, and silently ignores the rest.
+    # kube-prometheus-stack by default adopts only ServiceMonitors labelled
+    # with its Helm release name, and silently ignores the rest. Set this to
+    # yours.
     release: prometheus
 spec:
   selector:

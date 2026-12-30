@@ -10,7 +10,7 @@ func TestParse(t *testing.T) {
 		repository string
 		tag        string
 	}{
-		{in: "oci.crackerjack.net/findster/api:meky", repository: "oci.crackerjack.net/findster/api", tag: "meky"},
+		{in: "registry.example.com/shop/api:main", repository: "registry.example.com/shop/api", tag: "main"},
 		{in: "busybox", repository: "index.docker.io/library/busybox", tag: "latest"},
 		{in: "redis:7", repository: "index.docker.io/library/redis", tag: "7"},
 		{in: "ghcr.io/a/b:1.2@sha256:" + hex64, pinned: true},
@@ -34,17 +34,17 @@ func TestParse(t *testing.T) {
 const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestMatches(t *testing.T) {
-	r, _, _ := Parse("oci.crackerjack.net/findster/api:meky")
+	r, _, _ := Parse("registry.example.com/shop/api:main")
 	for prefix, want := range map[string]bool{
-		"oci.crackerjack.net":               true,
-		"oci.crackerjack.net/":              true,
-		"oci.crackerjack.net/findster":      true,
-		"oci.crackerjack.net/findster/api":  true,
-		"oci.crackerjack.net/find":          false, // not a whole segment
-		"oci.crackerjack.net.evil.example":  false,
+		"registry.example.com":              true,
+		"registry.example.com/":             true,
+		"registry.example.com/shop":         true,
+		"registry.example.com/shop/api":     true,
+		"registry.example.com/find":         false, // not a whole segment
+		"registry.example.com.evil.example": false,
 		"":                                  false,
 		"index.docker.io/library":           false,
-		"oci.crackerjack.net/findster/api2": false,
+		"registry.example.com/shop/api2":    false,
 	} {
 		if got := r.Matches(prefix); got != want {
 			t.Errorf("Matches(%q) = %v, want %v", prefix, got, want)

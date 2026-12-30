@@ -12,10 +12,10 @@ import (
 type Ref struct {
 	// Full is the reference as written in the workload.
 	Full string
-	// Registry is the registry host, e.g. "oci.crackerjack.net".
+	// Registry is the registry host, e.g. "registry.example.com".
 	Registry string
 	// Repository is the registry host plus path, without tag, e.g.
-	// "oci.crackerjack.net/findster/api". Docker Hub short names are expanded
+	// "registry.example.com/team/api". Docker Hub short names are expanded
 	// ("busybox" becomes "index.docker.io/library/busybox").
 	Repository string
 	Tag        string
@@ -47,8 +47,8 @@ func Parse(ref string) (r Ref, pinned bool, err error) {
 func (r Ref) Key() string { return r.Repository + ":" + r.Tag }
 
 // Matches reports whether the image falls under prefix, which is either a
-// registry host ("oci.crackerjack.net") or a repository path prefix
-// ("oci.crackerjack.net/findster"). Matching is on whole path segments.
+// registry host ("registry.example.com") or a repository path prefix
+// ("registry.example.com/team"). Matching is on whole path segments.
 func (r Ref) Matches(prefix string) bool {
 	prefix = strings.TrimSuffix(strings.TrimSpace(prefix), "/")
 	if prefix == "" {

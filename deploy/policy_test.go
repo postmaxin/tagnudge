@@ -137,7 +137,7 @@ func TestServiceMonitorFindsService(t *testing.T) {
 		t.Fatal("Service or ServiceMonitor missing")
 	}
 	if sm.GetLabels()["release"] != "prometheus" {
-		t.Error("meky's Prometheus ignores a ServiceMonitor without release=prometheus")
+		t.Error("kube-prometheus-stack by default ignores a ServiceMonitor without its release label")
 	}
 	sel, _, _ := unstructured.NestedStringMap(sm.Object, "spec", "selector", "matchLabels")
 	if len(sel) == 0 || sm.GetNamespace() != svc.GetNamespace() {
@@ -618,7 +618,7 @@ func testDenied(t *testing.T, c *cluster) {
 
 		// Metadata.
 		{"opts a release out", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.EnabledAnnotation: nil}})},
-		{"adds extra-images", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.ExtraAnnotation: "docker.io"}})},
+		{"narrows the images followed", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.ImagesAnnotation: "registry.example.com"}})},
 		{"forces a reconcile", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/requestedAt": "1", "reconcile.fluxcd.io/forceAt": "1"}})},
 		{"resets failure counts", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/resetAt": "1"}})},
 		{"changes an annotation", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"note": "y"}})},

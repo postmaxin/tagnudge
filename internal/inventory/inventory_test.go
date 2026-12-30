@@ -19,13 +19,13 @@ func podSpec(containers ...corev1.Container) corev1.PodSpec {
 func TestList(t *testing.T) {
 	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
 	dep := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "findster", Name: "api", Labels: map[string]string{
-			HelmNameLabel: "findster", HelmNamespaceLabel: "flux-system",
+		ObjectMeta: metav1.ObjectMeta{Namespace: "demo", Name: "api", Labels: map[string]string{
+			HelmNameLabel: "demo", HelmNamespaceLabel: "flux-system",
 		}},
 		Spec: appsv1.DeploymentSpec{Selector: sel, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 			InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
 			Containers: []corev1.Container{
-				{Name: "api", Image: "oci.crackerjack.net/findster/api:meky"},
+				{Name: "api", Image: "registry.example.com/shop/api:main"},
 				{Name: "sidecar", Image: "busybox"},
 			},
 		}}},
@@ -42,11 +42,11 @@ func TestList(t *testing.T) {
 	}
 	pod := func(name, api string) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: deploymentPod("findster", "api", name),
+			ObjectMeta: deploymentPod("demo", "api", name),
 			Spec: corev1.PodSpec{
 				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
 				Containers: []corev1.Container{
-					{Name: "api", Image: "oci.crackerjack.net/findster/api:meky"},
+					{Name: "api", Image: "registry.example.com/shop/api:main"},
 					{Name: "sidecar", Image: "busybox"},
 				},
 			},
@@ -60,10 +60,10 @@ func TestList(t *testing.T) {
 		}
 	}
 	other := pod("other", "x@sha256:zz")
-	other.ObjectMeta = deploymentPod("findster", "api-worker", "other")
+	other.ObjectMeta = deploymentPod("demo", "api-worker", "other")
 	cs := fake.NewSimpleClientset(dep, sts, ds,
-		pod("api-1", "oci.crackerjack.net/findster/api@sha256:aa"),
-		pod("api-2", "oci.crackerjack.net/findster/api@sha256:cc"),
+		pod("api-1", "registry.example.com/shop/api@sha256:aa"),
+		pod("api-2", "registry.example.com/shop/api@sha256:cc"),
 		other)
 
 	got, err := (&Kube{Client: cs}).List(context.Background())
@@ -73,18 +73,18 @@ func TestList(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("got %d workloads: %+v", len(got), got)
 	}
-	// Sorted by ID: db/StatefulSet/pg, findster/Deployment/api, kube-system/DaemonSet/agent.
-	if got[0].ID() != "db/StatefulSet/pg" || got[1].ID() != "findster/Deployment/api" || got[2].ID() != "kube-system/DaemonSet/agent" {
+	// Sorted by ID: db/StatefulSet/pg, demo/Deployment/api, kube-system/DaemonSet/agent.
+	if got[0].ID() != "db/StatefulSet/pg" || got[1].ID() != "demo/Deployment/api" || got[2].ID() != "kube-system/DaemonSet/agent" {
 		t.Fatalf("order: %v %v %v", got[0].ID(), got[1].ID(), got[2].ID())
 	}
 	api := got[1]
-	if api.Release == nil || api.Release.String() != "flux-system/findster" {
+	if api.Release == nil || api.Release.String() != "flux-system/demo" {
 		t.Errorf("release = %v", api.Release)
 	}
-	if want := []string{"busybox", "oci.crackerjack.net/findster/api:meky"}; len(api.Images) != 2 || api.Images[0] != want[0] || api.Images[1] != want[1] {
+	if want := []string{"busybox", "registry.example.com/shop/api:main"}; len(api.Images) != 2 || api.Images[0] != want[0] || api.Images[1] != want[1] {
 		t.Errorf("images = %v (init and container duplicates must collapse)", api.Images)
 	}
-	if d := api.Running["oci.crackerjack.net/findster/api:meky"]; !slices.Equal(d, []string{"sha256:aa", "sha256:cc"}) {
+	if d := api.Running["registry.example.com/shop/api:main"]; !slices.Equal(d, []string{"sha256:aa", "sha256:cc"}) {
 		t.Errorf("running = %v, want both replicas' digests", d)
 	}
 	if d := api.Running["busybox"]; !slices.Equal(d, []string{"sha256:bb"}) {
@@ -156,7 +156,7 @@ func ownedPod(ns, name, kind, ownerName string, labels map[string]string) metav1
 // Overlapping selectors must not let one workload borrow another's digest.
 func TestRunningFollowsOwnerReferencesNotSelectors(t *testing.T) {
 	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
-	tpl := corev1.PodTemplateSpec{Spec: podSpec(corev1.Container{Name: "api", Image: "reg/api:meky"})}
+	tpl := corev1.PodTemplateSpec{Spec: podSpec(corev1.Container{Name: "api", Image: "reg/api:main"})}
 	meta := metav1.ObjectMeta{Namespace: "n", Name: "api"}
 	pod := func(om metav1.ObjectMeta, id string) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: om, Spec: tpl.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning,
@@ -180,7 +180,7 @@ func TestRunningFollowsOwnerReferencesNotSelectors(t *testing.T) {
 	}
 	for _, w := range got {
 		want := map[string]string{"Deployment": "sha256:dep", "StatefulSet": "sha256:sts", "DaemonSet": "sha256:ds"}[w.Kind]
-		if d := w.Running["reg/api:meky"]; !slices.Equal(d, []string{want}) {
+		if d := w.Running["reg/api:main"]; !slices.Equal(d, []string{want}) {
 			t.Errorf("%s running = %q, want %q", w.ID(), d, want)
 		}
 	}

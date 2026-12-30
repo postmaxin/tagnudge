@@ -26,7 +26,7 @@ func TestRemoteDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref := host + "/test/app:meky"
+	ref := host + "/test/app:main"
 	tag, err := name.NewTag(ref, name.Insecure)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestRemoteDigestHonorsContextOnHungRegistry(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	r := &Remote{Insecure: map[string]bool{host: true}}
-	if _, err := r.Digest(ctx, host+"/test/app:meky"); err == nil {
+	if _, err := r.Digest(ctx, host+"/test/app:main"); err == nil {
 		t.Fatal("want error")
 	}
 	if time.Since(start) > 5*time.Second {
@@ -73,24 +73,24 @@ func TestRemoteDigestHonorsContextOnHungRegistry(t *testing.T) {
 }
 
 func TestMirroredRegistriesAreLookedUpOnTheMirror(t *testing.T) {
-	r := &Remote{Mirror: "oci.example.com", Mirrored: map[string]bool{"docker.io": true, "ghcr.io": true}}
+	r := &Remote{Mirror: "mirror.example.com", Mirrored: map[string]bool{"docker.io": true, "ghcr.io": true}}
 	for in, want := range map[string]string{
-		"redis:7":                               "oci.example.com/docker.io/library/redis:7",
-		"docker.io/redis:7":                     "oci.example.com/docker.io/library/redis:7",
-		"index.docker.io/library/redis:7":       "oci.example.com/docker.io/library/redis:7",
-		"registry-1.docker.io/grafana/loki:3":   "oci.example.com/docker.io/grafana/loki:3",
-		"ghcr.io/team/api:meky":                 "oci.example.com/ghcr.io/team/api:meky",
-		"oci.example.com/findster/api:meky":     "oci.example.com/findster/api:meky",
-		"oci.example.com/ghcr.io/team/api:meky": "oci.example.com/ghcr.io/team/api:meky",
-		"public.ecr.aws/x/y:1":                  "public.ecr.aws/x/y:1",
+		"redis:7":                                  "mirror.example.com/docker.io/library/redis:7",
+		"docker.io/redis:7":                        "mirror.example.com/docker.io/library/redis:7",
+		"index.docker.io/library/redis:7":          "mirror.example.com/docker.io/library/redis:7",
+		"registry-1.docker.io/grafana/loki:3":      "mirror.example.com/docker.io/grafana/loki:3",
+		"ghcr.io/team/api:main":                    "mirror.example.com/ghcr.io/team/api:main",
+		"mirror.example.com/shop/api:main":         "mirror.example.com/shop/api:main",
+		"mirror.example.com/ghcr.io/team/api:main": "mirror.example.com/ghcr.io/team/api:main",
+		"public.ecr.aws/x/y:1":                     "public.ecr.aws/x/y:1",
 	} {
 		got, err := r.target(in)
 		if err != nil || got.Name() != want {
 			t.Errorf("target(%q) = %q, %v; want %q", in, got.Name(), err, want)
 		}
 	}
-	got, err := (&Remote{Mirrored: map[string]bool{"ghcr.io": true}}).target("ghcr.io/team/api:meky")
-	if err != nil || got.Name() != "ghcr.io/team/api:meky" {
+	got, err := (&Remote{Mirrored: map[string]bool{"ghcr.io": true}}).target("ghcr.io/team/api:main")
+	if err != nil || got.Name() != "ghcr.io/team/api:main" {
 		t.Errorf("no mirror: %q, %v", got.Name(), err)
 	}
 }
@@ -103,7 +103,7 @@ func TestDigestThroughMirror(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tag, err := name.NewTag(host+"/ghcr.io/team/api:meky", name.Insecure)
+	tag, err := name.NewTag(host+"/ghcr.io/team/api:main", name.Insecure)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestDigestThroughMirror(t *testing.T) {
 	want, _ := img.Digest()
 
 	r := &Remote{Insecure: map[string]bool{host: true}, Mirror: host, Mirrored: map[string]bool{"ghcr.io": true}}
-	got, err := r.Digest(context.Background(), "ghcr.io/team/api:meky")
+	got, err := r.Digest(context.Background(), "ghcr.io/team/api:main")
 	if err != nil || got != want.String() {
 		t.Errorf("digest = %q, %v; want %s", got, err, want)
 	}
@@ -128,7 +128,7 @@ func TestRemoteDigestOfIndexIsTheIndexDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref := host + "/test/multi:meky"
+	ref := host + "/test/multi:main"
 	tag, err := name.NewTag(ref, name.Insecure)
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +198,7 @@ func TestSameContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref := host + "/test/app:meky"
+	ref := host + "/test/app:main"
 	old := pushIndex(t, ref, one)
 	attestationsOnly := pushIndex(t, ref, one)
 	moved := pushIndex(t, ref, two)
