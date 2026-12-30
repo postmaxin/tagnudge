@@ -53,8 +53,16 @@ func (r Release) scope() scope {
 	var s scope
 	for _, p := range strings.Split(v, ",") {
 		if p = strings.TrimSuffix(strings.TrimSpace(p), "/"); p != "" {
-			s.prefixes = append(s.prefixes, p)
+			s.prefixes = append(s.prefixes, hubHost(p))
 		}
+	}
+	return s
+}
+
+// hubHost writes Docker Hub's host the way parsed references do.
+func hubHost(s string) string {
+	if s == "docker.io" || strings.HasPrefix(s, "docker.io/") {
+		return "index." + s
 	}
 	return s
 }
@@ -81,8 +89,7 @@ type Plan struct {
 	// SkipPullPolicy marks a Skip caused by an in-scope container that does
 	// not set imagePullPolicy: Always.
 	SkipPullPolicy bool
-	// SkipNoImages marks a Skip caused by an images annotation that names
-	// nothing.
+	// SkipNoImages marks a Skip caused by there being no floating tag to follow.
 	SkipNoImages bool
 	// Generation and Previous are the release as it was listed, so that an
 	// apply can tell whether it changed anything.
@@ -97,10 +104,9 @@ type Change struct {
 	From, To string
 }
 
-// Build returns one Plan per enabled release that has at least one in-scope
-// image. Releases without in-scope images get no plan, except that a blank
-// images annotation gets a skipped one so that it is reported. Plans are sorted
-// by release.
+// Build returns one Plan per enabled release, sorted by release. A release with
+// nothing to follow gets a skipped one, so that a mistake in its annotation is
+// reported. One that has no workloads (yet) gets none.
 func Build(snap sweep.Snapshot, releases []Release) []Plan {
 	byRelease := map[inventory.ReleaseRef][]sweep.ImageStatus{}
 	workloads := map[inventory.ReleaseRef]map[string]inventory.Workload{}
@@ -163,6 +169,13 @@ func Build(snap sweep.Snapshot, releases []Release) []Plan {
 				ImagesAnnotation + " annotation"
 		}
 		if len(perWorkload) == 0 && skip == "" {
+			if len(workloads[rel.Ref]) > 0 {
+				reason := "it has no floating image tag to follow"
+				if !scope.all {
+					reason = "the " + ImagesAnnotation + " annotation matches none of its floating image tags"
+				}
+				plans = append(plans, Plan{Release: rel.Ref, SkipNoImages: true, Skip: reason})
+			}
 			continue
 		}
 		plan := Plan{Release: rel.Ref, Skip: skip, SkipPullPolicy: cached != "", Generation: rel.Generation, Previous: rel.Digests}
@@ -204,6 +217,13 @@ func (s scope) rawMatches(img string) bool {
 	if s.all {
 		return true
 	}
+	// Short names are Docker Hub's: "redis:x", "team/app:x".
+	if host, _, slash := strings.Cut(img, "/"); !slash {
+		img = "index.docker.io/library/" + img
+	} else if !strings.ContainsAny(host, ".:") && host != "localhost" {
+		img = "index.docker.io/" + img
+	}
+	img = hubHost(img)
 	for _, p := range s.prefixes {
 		if img == p || strings.HasPrefix(img, p+"/") {
 			return true

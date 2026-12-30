@@ -10,9 +10,10 @@
   `tagnudge.crackerjack.im/enabled: "true"` are nudged. Every floating tag in
   such a release is followed, unless `tagnudge.crackerjack.im/images` narrows
   that to a comma-separated list of registry hosts or repository prefixes, e.g.
-  `registry.example.com,index.docker.io/library/postgres`. Docker Hub short
-  names are not expanded there. A blank annotation matches nothing; it is logged
-  and counted as `skipped_no_images`.
+  `registry.example.com,docker.io/library/postgres`. Write Docker Hub names in
+  full, as there: a bare `postgres` is not expanded. A blank annotation matches
+  nothing. An opted-in release with no tag to follow is logged and counted as
+  `skipped_no_images`.
 - **Nudges** with a server-side apply (field manager `tagnudge`, no force) of a
   `spec.postRenderers[].kustomize.patches` entry that adds the pod-template
   annotation `tagnudge.crackerjack.im/digests: <hash>`. The hash is derived from

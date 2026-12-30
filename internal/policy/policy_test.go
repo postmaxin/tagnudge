@@ -147,7 +147,7 @@ func TestUnresolvedOutOfScopeImageDoesNotBlock(t *testing.T) {
 	}
 }
 
-func TestPlansAreSortedAndNoInScopeMeansNoPlan(t *testing.T) {
+func TestPlansAreSorted(t *testing.T) {
 	snap := snapOf(
 		st(relA, "Deployment", "api", own+"/a:main", "sha256:1"),
 		st(relB, "Deployment", "srv", own+"/b:main", "sha256:2"),
@@ -156,9 +156,45 @@ func TestPlansAreSortedAndNoInScopeMeansNoPlan(t *testing.T) {
 	if len(plans) != 2 || plans[0].Release != relB || plans[1].Release != relA {
 		t.Fatalf("plans = %+v", plans)
 	}
-	only3rd := snapOf(st(relA, "Deployment", "api", "redis:7", "sha256:1"))
-	if plans := Build(only3rd, []Release{enabled(relA, own)}); len(plans) != 0 {
-		t.Errorf("no in-scope images must not plan: %+v", plans)
+}
+
+func TestNothingToFollowIsReported(t *testing.T) {
+	redis := snapOf(st(relA, "Deployment", "api", "redis:7", "sha256:1"))
+	pinned := snapOf(st(relA, "Deployment", "api", "redis:7", "sha256:1"))
+	pinned.Statuses = nil // the sweep leaves digest-pinned images out
+	all := Release{Ref: relA, Annotations: map[string]string{EnabledAnnotation: "true"}}
+	for name, plans := range map[string][]Plan{
+		"annotation matches nothing": Build(redis, []Release{enabled(relA, own)}),
+		"only pinned images":         Build(pinned, []Release{all}),
+	} {
+		if len(plans) != 1 || !plans[0].SkipNoImages || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
+			t.Errorf("%s: plans = %+v", name, plans)
+		}
+	}
+	if plans := Build(sweep.Snapshot{}, []Release{enabled(relA, own)}); len(plans) != 0 {
+		t.Errorf("a release without workloads must not plan: %+v", plans)
+	}
+}
+
+func TestDockerHubNamesInTheImagesAnnotation(t *testing.T) {
+	snap := snapOf(st(relA, "Deployment", "api", "redis:7", "sha256:1"))
+	for prefix, want := range map[string]bool{
+		"docker.io": true, "docker.io/": true, "docker.io/library/redis": true,
+		"index.docker.io/library/redis": true, "docker.io/library/red": false, "docker.io.example.com": false,
+	} {
+		plans := Build(snap, []Release{enabled(relA, prefix)})
+		if got := len(plans) == 1 && len(plans[0].Workloads) == 1; got != want {
+			t.Errorf("%q follows redis:7 = %v, plans = %+v", prefix, got, plans)
+		}
+	}
+	hub := enabled(relA, "docker.io").scope()
+	for img, want := range map[string]bool{
+		"redis:bad tag": true, "team/app:bad tag": true, "docker.io/team/app:bad tag": true,
+		"localhost/app:bad tag": false, "reg:5000/app:bad tag": false,
+	} {
+		if got := hub.rawMatches(img); got != want {
+			t.Errorf("rawMatches(%q) = %v", img, got)
+		}
 	}
 }
 

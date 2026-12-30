@@ -15,8 +15,8 @@ metadata:
   namespace: apps
   annotations:
     tagnudge.crackerjack.im/enabled: "true" # follow every floating tag
-    # Optional, to follow less (blank: nothing). Docker Hub: index.docker.io/library/NAME
-    tagnudge.crackerjack.im/images: "registry.example.com,index.docker.io/library/redis"
+    # Optional: follow only these registries or repositories.
+    tagnudge.crackerjack.im/images: "registry.example.com,docker.io/library/redis"
 spec:
   interval: 10m
   chart: {spec: {chart: app, sourceRef: {kind: HelmRepository, name: example}}}
