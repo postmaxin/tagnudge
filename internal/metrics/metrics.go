@@ -40,7 +40,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		}),
 		sweepFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "tagnudge_sweep_failures_total",
-			Help: "Sweeps that failed outright (could not list workloads).",
+			Help: "Sweeps that failed outright (could not list workloads or HelmReleases).",
 		}),
 		images: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "tagnudge_images_tracked",
@@ -54,6 +54,9 @@ func New(reg prometheus.Registerer) *Metrics {
 // SweepFailed counts a failed sweep.
 func (m *Metrics) SweepFailed() { m.sweepFailures.Inc() }
 
+// Completed records when a sweep that could also nudge was made.
+func (m *Metrics) Completed(at time.Time) { m.sweepTime.Set(float64(at.Unix())) }
+
 // Update replaces the per-image series with those of snap, so series for
 // workloads or images that no longer exist disappear.
 func (m *Metrics) Update(snap sweep.Snapshot) {
@@ -66,6 +69,7 @@ func (m *Metrics) Update(snap sweep.Snapshot) {
 	type group struct {
 		labels   prometheus.Labels
 		outdated bool
+		known    bool // some pod reports a digest to compare
 		since    time.Time
 	}
 	groups := map[string]*group{}
@@ -86,21 +90,23 @@ func (m *Metrics) Update(snap sweep.Snapshot) {
 			groups[k] = g
 		}
 		g.outdated = g.outdated || st.Outdated
+		g.known = g.known || len(st.Running) > 0
 		if st.Since.After(g.since) {
 			g.since = st.Since
 		}
 	}
 	for _, g := range groups {
-		v := 0.0
-		if g.outdated {
-			v = 1
+		if g.known {
+			v := 0.0
+			if g.outdated {
+				v = 1
+			}
+			m.outdated.With(g.labels).Set(v)
 		}
-		m.outdated.With(g.labels).Set(v)
 		m.sinceMoved.With(g.labels).Set(float64(g.since.Unix()))
 	}
 	for key := range snap.Failed {
 		m.resolveErrors.WithLabelValues(key).Set(1)
 	}
 	m.images.Set(float64(len(snap.Resolved) + len(snap.Failed)))
-	m.sweepTime.Set(float64(snap.At.Unix()))
 }

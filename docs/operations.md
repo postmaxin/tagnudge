@@ -48,30 +48,45 @@ A change that would happen is logged, not counted.
 
 | Metric (`tagnudge_` prefix) | Meaning |
 |---|---|
-| `image_outdated` | Pods run another digest than the tag has now |
+| `image_outdated` | Pods run another digest than the tag has now. Absent if no pod reports a registry digest |
 | `image_tag_digest_since_timestamp_seconds` | When tagnudge first saw the tag at its current digest |
 | `image_resolve_failed` | The tag could not be looked up in the last sweep |
 | `images_tracked` | Distinct floating tags in the last sweep |
 | `nudge_total{result}` | Each pass per release, no-ops included: `applied`, `conflict`, `error`, `skipped`, `skipped_pull_policy`, `skipped_no_images` |
 | `nudge_changes_total` | Applies that changed a hash (never in `--dry-run`), also logged as "tagnudge changed release" |
-| `last_sweep_timestamp_seconds` | Time of the last completed sweep |
-| `sweep_failures_total` | Sweeps that could not list workloads |
+| `last_sweep_timestamp_seconds` | Time of the last sweep that could list workloads and HelmReleases |
+| `sweep_failures_total` | Sweeps that could not list workloads or HelmReleases |
 
 An image counts as outdated when a digest any of its pods reports differs from
 the tag's manifest digest (the index digest for multi-arch tags, which is what
-containerd records for tag pulls; verify on a real node before trusting an
-alert). When they differ, both manifests are fetched and compared: a push that
+containerd records for tag pulls). When they differ, both manifests are fetched and compared: a push that
 changed only attestations (same image configs) is not outdated. The answer is
 kept in memory, so after a restart such a workload can show as outdated again if
 the registry has already garbage collected the older manifest.
 
-## Helm remediation
+## When the new image is broken
 
 tagnudge upgrades a release whenever its tag moves, including to a broken image.
-With `spec.upgrade.remediation.retries` set, helm-controller may repeat the
-failing upgrade and roll the pods each time; with `-1` there is no limit. Keep
-`retries` small (or unset) on opted-in releases. This has not been tried against
-a real helm-controller.
+It does so once per digest and does not watch the result: `image_outdated` is 0
+while the broken image runs, because the tag still points at it. Alert on the
+HelmRelease not being Ready instead.
+
+What helm-controller does next depends on the release's `spec.upgrade`. In a test
+with helm-controller 1.7.1, `strategy.name: RetryOnFailure` and an image that
+exits at once:
+
+- The upgrade failed at its timeout, and helm-controller tried again every 5
+  minutes. The retries did not roll the pods.
+- Pushing a good image fixed it with no other step. The good pod was ready about
+  a minute after the push. The release was Ready again only about 5 minutes later,
+  at the next retry.
+
+With `spec.upgrade.remediation.retries` set, helm-controller may instead repeat
+the failing upgrade and roll the pods each time; with `-1` there is no limit. Keep
+`retries` small (or unset) on opted-in releases. That has not been tested.
+
+A Deployment with `strategy: RollingUpdate` normally keeps its old pods until the
+new ones are ready. With `Recreate`, a broken image is an outage.
 
 ## Opting out
 

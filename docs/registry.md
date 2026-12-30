@@ -35,6 +35,15 @@ If the tagnudge image itself is in a private registry, the Deployment also needs
 pull-through cache with that path layout, and keep the list in step with what
 the cache serves.
 
+A cache that fetches on demand may download the whole image, for every platform,
+when tagnudge asks for its tag. The first sweep then counts against Docker Hub's
+pull limit for every uncached image in the cluster. Lookups without `--mirror` are
+manifest `HEAD` requests and download no image.
+
+Set it if an opted-in release follows an upstream tag that your nodes pull through
+the cache: the cache may serve the old digest for a while, and pods rolled in that
+time would stay on it.
+
 There is no fallback to the upstream: if the mirror cannot answer, the tag counts
 as unresolved and releases that depend on it are skipped. Other registries are
 contacted directly.

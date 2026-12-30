@@ -19,6 +19,7 @@ func status(ns, name, image string, outdated bool) sweep.ImageStatus {
 	return sweep.ImageStatus{
 		Workload: inventory.Workload{Namespace: ns, Kind: "Deployment", Name: name},
 		Image:    image, Ref: ref, Outdated: outdated, Since: time.Unix(100, 0),
+		Running: []string{"sha256:r"},
 	}
 }
 
@@ -51,6 +52,19 @@ tagnudge_image_outdated{image="index.docker.io/library/redis",namespace="a",tag=
 	}
 	if n := testutil.CollectAndCount(m.resolveErrors); n != 0 {
 		t.Errorf("resolve_failed must clear, got %d", n)
+	}
+}
+
+func TestImageWithNothingToCompareHasNoOutdatedSeries(t *testing.T) {
+	m := New(prometheus.NewRegistry())
+	st := status("a", "x", "redis:7", false)
+	st.Running = nil // no pod, or the runtime reports no registry digest
+	m.Update(sweep.Snapshot{Statuses: []sweep.ImageStatus{st}})
+	if n := testutil.CollectAndCount(m.outdated); n != 0 {
+		t.Errorf("outdated series = %d, want none rather than a 0 nobody checked", n)
+	}
+	if n := testutil.CollectAndCount(m.sinceMoved); n != 1 {
+		t.Errorf("since series = %d", n)
 	}
 }
 

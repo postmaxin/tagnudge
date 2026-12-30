@@ -36,12 +36,13 @@ func (r resolver) Digest(_ context.Context, ref string) (string, error) {
 
 type releases struct {
 	list     []policy.Release
+	listErr  error
 	applied  []policy.Plan
 	applyErr map[string]error
 	changes  []policy.Change
 }
 
-func (r *releases) Releases(context.Context) ([]policy.Release, error) { return r.list, nil }
+func (r *releases) Releases(context.Context) ([]policy.Release, error) { return r.list, r.listErr }
 func (r *releases) Apply(_ context.Context, p policy.Plan) ([]policy.Change, error) {
 	r.applied = append(r.applied, p)
 	return r.changes, r.applyErr[p.Release.Name]
@@ -64,6 +65,7 @@ func setup(ws []inventory.Workload, res resolver, rel *releases) (*Controller, *
 
 func wl(name, rel, image string) inventory.Workload {
 	return inventory.Workload{Namespace: "ns", Kind: "Deployment", Name: name, Images: []string{image},
+		Running: map[string][]string{image: {"sha256:1"}},
 		Release: &inventory.ReleaseRef{Namespace: "flux-system", Name: rel}}
 }
 
@@ -144,6 +146,37 @@ func TestRunSweepFailureIsReturned(t *testing.T) {
 	c.Sweeper.Lister = &lister{err: errors.New("api down")}
 	if err := c.Run(context.Background()); err == nil {
 		t.Fatal("want error")
+	}
+}
+
+func TestRunReleaseListFailureIsAFailedSweep(t *testing.T) {
+	image := "registry.example.com/a:main"
+	c, _ := setup([]inventory.Workload{wl("a", "one", image)}, resolver{image: "sha256:1"},
+		&releases{listErr: errors.New("no such resource")})
+	if err := c.Run(context.Background()); err == nil {
+		t.Fatal("want error")
+	}
+	want := `
+# HELP tagnudge_last_sweep_timestamp_seconds Unix time of the last completed sweep.
+# TYPE tagnudge_last_sweep_timestamp_seconds gauge
+tagnudge_last_sweep_timestamp_seconds 0
+# HELP tagnudge_sweep_failures_total Sweeps that failed outright (could not list workloads or HelmReleases).
+# TYPE tagnudge_sweep_failures_total counter
+tagnudge_sweep_failures_total 1
+`
+	if err := testutil.GatherAndCompare(lastReg, strings.NewReader(want),
+		"tagnudge_last_sweep_timestamp_seconds", "tagnudge_sweep_failures_total"); err != nil {
+		t.Error(err)
+	}
+	c.Releases = &releases{}
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mfs, _ := lastReg.Gather()
+	for _, mf := range mfs {
+		if mf.GetName() == "tagnudge_last_sweep_timestamp_seconds" && mf.GetMetric()[0].GetGauge().GetValue() == 0 {
+			t.Error("a good sweep must set the time")
+		}
 	}
 }
 
