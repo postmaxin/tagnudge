@@ -31,16 +31,15 @@ import (
 
 func main() {
 	var (
-		resolveTO   = flag.Duration("resolve-timeout", 30*time.Second, "time limit for each image tag lookup")
-		interval    = flag.Duration("interval", 5*time.Minute, "time between sweeps")
-		listen      = flag.String("listen", ":8080", "address for /metrics, /healthz and /readyz")
-		ownRegistry = flag.String("own-registry", "oci.crackerjack.net", "registry whose tags are followed in opted-in releases")
-		insecure    = flag.String("insecure-registries", "", "comma-separated registry hosts to contact over plain HTTP")
-		mirror      = flag.String("mirror", "oci.crackerjack.net", "registry serving upstream registries as <mirror>/<upstream-host>/<path>; empty disables")
-		mirrored    = flag.String("mirrored-registries", "docker.io,ghcr.io,quay.io,registry.k8s.io,nvcr.io", "upstream registry hosts looked up through --mirror")
-		hrVersion   = flag.String("helmrelease-version", "v2", "HelmRelease API version in helm.toolkit.fluxcd.io")
-		dryRun      = flag.Bool("dry-run", false, "server-side dry-run the nudges instead of applying them")
-		kubeconfig  = flag.String("kubeconfig", "", "kubeconfig path; empty means in-cluster")
+		resolveTO  = flag.Duration("resolve-timeout", 30*time.Second, "time limit for each image tag lookup")
+		interval   = flag.Duration("interval", 5*time.Minute, "time between sweeps")
+		listen     = flag.String("listen", ":8080", "address for /metrics, /healthz and /readyz")
+		insecure   = flag.String("insecure-registries", "", "comma-separated registry hosts to contact over plain HTTP")
+		mirror     = flag.String("mirror", "oci.crackerjack.net", "registry serving upstream registries as <mirror>/<upstream-host>/<path>; empty disables")
+		mirrored   = flag.String("mirrored-registries", "docker.io,ghcr.io,quay.io,registry.k8s.io,nvcr.io", "upstream registry hosts looked up through --mirror")
+		hrVersion  = flag.String("helmrelease-version", "v2", "HelmRelease API version in helm.toolkit.fluxcd.io")
+		dryRun     = flag.Bool("dry-run", false, "server-side dry-run the nudges instead of applying them")
+		kubeconfig = flag.String("kubeconfig", "", "kubeconfig path; empty means in-cluster")
 	)
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -82,7 +81,6 @@ func main() {
 		},
 		Metrics:     metrics.New(reg),
 		Releases:    &nudge.Client{Dynamic: dyn, GVR: gvr, DryRun: *dryRun},
-		OwnRegistry: *ownRegistry,
 		Log:         log,
 		NudgeResult: controller.NewNudgeResult(reg),
 		Changes:     controller.NewChanges(reg),
@@ -104,7 +102,7 @@ func main() {
 		}
 	}()
 
-	log.Info("starting", "interval", interval.String(), "ownRegistry", *ownRegistry, "dryRun", *dryRun)
+	log.Info("starting", "interval", interval.String(), "dryRun", *dryRun)
 	pass := func() {
 		// A pass must end before the next one is due, so a registry or API
 		// server that stops answering cannot stall sweeps forever.

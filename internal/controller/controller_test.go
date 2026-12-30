@@ -57,7 +57,6 @@ func setup(ws []inventory.Workload, res resolver, rel *releases) (*Controller, *
 		Sweeper:     &sweep.Sweeper{Lister: &lister{ws: ws}, Resolver: res},
 		Metrics:     metrics.New(reg),
 		Releases:    rel,
-		OwnRegistry: "registry.example.com",
 		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NudgeResult: nr,
 	}, nr
@@ -196,9 +195,12 @@ func TestRunSkipsAReleaseThatMayNotPullTheNewImage(t *testing.T) {
 	w.Images = append(w.Images, hub)
 	res := resolver{own: "sha256:1", "index.docker.io/library/redis:7": "sha256:2"}
 
+	narrowed := optIn("shop")
+	narrowed.Annotations[policy.ImagesAnnotation] = "registry.example.com"
+
 	// An out-of-scope image may be cached; it never triggers a nudge.
 	w.NotAlwaysPulled = map[string]bool{hub: true}
-	rel := &releases{list: []policy.Release{optIn("shop")}}
+	rel := &releases{list: []policy.Release{narrowed}}
 	c, _ := setup([]inventory.Workload{w}, res, rel)
 	if err := c.Run(context.Background()); err != nil {
 		t.Fatal(err)
@@ -221,7 +223,30 @@ func TestRunSkipsAReleaseThatMayNotPullTheNewImage(t *testing.T) {
 	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "shop", "skipped_pull_policy")); got != 1 {
 		t.Errorf("skipped_pull_policy = %v", got)
 	}
-	if !strings.Contains(logs.String(), "imagePullPolicy: Always") || !strings.Contains(logs.String(), own) {
+	if !strings.Contains(logs.String(), "imagePullPolicy: Always") || !strings.Contains(logs.String(), own) ||
+		!strings.Contains(logs.String(), policy.ImagesAnnotation) {
+		t.Errorf("logs = %s", logs.String())
+	}
+}
+
+func TestRunReportsABlankImagesAnnotation(t *testing.T) {
+	const img = "registry.example.com/shop/api:main"
+	blank := optIn("shop")
+	blank.Annotations[policy.ImagesAnnotation] = " , "
+	rel := &releases{list: []policy.Release{blank}}
+	c, nr := setup([]inventory.Workload{wl("api", "shop", img)}, resolver{img: "sha256:1"}, rel)
+	var logs strings.Builder
+	c.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := c.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rel.applied) != 0 {
+		t.Errorf("applied = %+v", rel.applied)
+	}
+	if got := testutil.ToFloat64(nr.WithLabelValues("flux-system", "shop", "skipped_no_images")); got != 1 {
+		t.Errorf("skipped_no_images = %v", got)
+	}
+	if !strings.Contains(logs.String(), policy.ImagesAnnotation) {
 		t.Errorf("logs = %s", logs.String())
 	}
 }

@@ -23,13 +23,12 @@ type Releases interface {
 
 // Controller ties the sweep, metrics, policy and nudge together.
 type Controller struct {
-	Sweeper     *sweep.Sweeper
-	Metrics     *metrics.Metrics
-	Releases    Releases
-	OwnRegistry string
-	Log         *slog.Logger
+	Sweeper  *sweep.Sweeper
+	Metrics  *metrics.Metrics
+	Releases Releases
+	Log      *slog.Logger
 	// NudgeResult counts apply outcomes by result: applied, conflict, error,
-	// skipped, skipped_pull_policy.
+	// skipped, skipped_pull_policy, skipped_no_images.
 	NudgeResult *prometheus.CounterVec
 	// Changes counts applies that changed a release's hashes.
 	Changes *prometheus.CounterVec
@@ -42,7 +41,7 @@ type Controller struct {
 func NewNudgeResult(reg prometheus.Registerer) *prometheus.CounterVec {
 	c := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "tagnudge_nudge_total",
-		Help: "Nudge attempts per HelmRelease by result: applied, conflict, error, skipped, skipped_pull_policy.",
+		Help: "Nudge attempts per HelmRelease by result: applied, conflict, error, skipped, skipped_pull_policy, skipped_no_images.",
 	}, []string{"namespace", "release", "result"})
 	reg.MustRegister(c)
 	return c
@@ -76,7 +75,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		c.Log.Error("list helmreleases", "err", err)
 		return nil
 	}
-	for _, plan := range policy.Build(snap, releases, c.OwnRegistry) {
+	for _, plan := range policy.Build(snap, releases) {
 		c.nudge(ctx, plan)
 	}
 	return nil
@@ -93,8 +92,11 @@ func (c *Controller) nudge(ctx context.Context, plan policy.Plan) {
 	if plan.Skip != "" {
 		log.Warn("not nudging this sweep", "reason", plan.Skip)
 		result := "skipped"
-		if plan.SkipPullPolicy {
+		switch {
+		case plan.SkipPullPolicy:
 			result = "skipped_pull_policy"
+		case plan.SkipNoImages:
+			result = "skipped_no_images"
 		}
 		c.count(plan, result)
 		return

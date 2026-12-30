@@ -4,6 +4,7 @@ package policy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,9 +16,9 @@ import (
 const (
 	// EnabledAnnotation opts the release in when its value is "true".
 	EnabledAnnotation = "tagnudge.crackerjack.im/enabled"
-	// ExtraAnnotation adds registries or repository prefixes (comma-separated)
-	// whose floating tags are followed in addition to the own registry.
-	ExtraAnnotation = "tagnudge.crackerjack.im/extra-images"
+	// ImagesAnnotation, if present, narrows the floating tags followed to those
+	// under these registry hosts or repository prefixes (comma-separated).
+	ImagesAnnotation = "tagnudge.crackerjack.im/images"
 )
 
 // Release is a HelmRelease as far as policy cares.
@@ -34,16 +35,28 @@ type Release struct {
 // Enabled reports whether the release opted in.
 func (r Release) Enabled() bool { return r.Annotations[EnabledAnnotation] == "true" }
 
-// Scope returns the registry or repository prefixes the release follows:
-// ownRegistry plus the release's extra-images annotation.
-func (r Release) Scope(ownRegistry string) []string {
-	scope := []string{ownRegistry}
-	for _, p := range strings.Split(r.Annotations[ExtraAnnotation], ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			scope = append(scope, p)
+// scope is the set of images a release follows.
+type scope struct {
+	all      bool // no images annotation: every floating tag
+	prefixes []string
+}
+
+// empty reports a scope that no image can be in.
+func (s scope) empty() bool { return !s.all && len(s.prefixes) == 0 }
+
+func (r Release) scope() scope {
+	v, ok := r.Annotations[ImagesAnnotation]
+	if !ok {
+		return scope{all: true}
+	}
+	// A blank annotation must not widen to everything.
+	var s scope
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSuffix(strings.TrimSpace(p), "/"); p != "" {
+			s.prefixes = append(s.prefixes, p)
 		}
 	}
-	return scope
+	return s
 }
 
 // WorkloadNudge is the value to assert on one workload's pod template.
@@ -68,6 +81,9 @@ type Plan struct {
 	// SkipPullPolicy marks a Skip caused by an in-scope container that does
 	// not set imagePullPolicy: Always.
 	SkipPullPolicy bool
+	// SkipNoImages marks a Skip caused by an images annotation that names
+	// nothing.
+	SkipNoImages bool
 	// Generation and Previous are the release as it was listed, so that an
 	// apply can tell whether it changed anything.
 	Generation int64
@@ -82,9 +98,10 @@ type Change struct {
 }
 
 // Build returns one Plan per enabled release that has at least one in-scope
-// image. Releases without in-scope images get no plan. Plans are sorted by
-// release.
-func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
+// image. Releases without in-scope images get no plan, except that a blank
+// images annotation gets a skipped one so that it is reported. Plans are sorted
+// by release.
+func Build(snap sweep.Snapshot, releases []Release) []Plan {
 	byRelease := map[inventory.ReleaseRef][]sweep.ImageStatus{}
 	workloads := map[inventory.ReleaseRef]map[string]inventory.Workload{}
 	for _, w := range snap.Workloads {
@@ -107,7 +124,12 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 		if !rel.Enabled() {
 			continue
 		}
-		scope := rel.Scope(ownRegistry)
+		scope := rel.scope()
+		if scope.empty() {
+			plans = append(plans, Plan{Release: rel.Ref, SkipNoImages: true,
+				Skip: "the " + ImagesAnnotation + " annotation is blank, so it matches no image; list registries or repositories in it, or remove it to follow every floating tag"})
+			continue
+		}
 		perWorkload := map[string][]string{} // workload ID -> digests of its in-scope images
 		skip := ""
 		cached := "" // an in-scope image a node may not pull again
@@ -115,13 +137,13 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 		// the release without it would drop its workload's patch.
 		for _, w := range workloads[rel.Ref] {
 			for _, img := range w.Images {
-				if snap.ParseFailed[img] != nil && rawInScope(img, scope) {
+				if snap.ParseFailed[img] != nil && scope.rawMatches(img) {
 					skip = "cannot parse " + img + ": " + snap.ParseFailed[img].Error()
 				}
 			}
 		}
 		for _, st := range byRelease[rel.Ref] {
-			if !inScope(st, scope) {
+			if !scope.matches(st) {
 				continue
 			}
 			// A rolled pod on a node that has the old image would keep running
@@ -137,7 +159,8 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 			perWorkload[id] = append(perWorkload[id], st.Digest)
 		}
 		if cached != "" {
-			skip = cached + " is not imagePullPolicy: Always, so rolling its pods may not pull the new image"
+			skip = cached + " is not imagePullPolicy: Always, so rolling its pods may not pull the new image; set it, or leave the image out with the " +
+				ImagesAnnotation + " annotation"
 		}
 		if len(perWorkload) == 0 && skip == "" {
 			continue
@@ -176,13 +199,12 @@ func Build(snap sweep.Snapshot, releases []Release, ownRegistry string) []Plan {
 	return plans
 }
 
-// rawInScope is inScope for an image string that could not be parsed.
-func rawInScope(img string, scope []string) bool {
-	for _, p := range scope {
-		p = strings.TrimSuffix(strings.TrimSpace(p), "/")
-		if p == "" {
-			continue
-		}
+// rawMatches is matches for an image string that could not be parsed.
+func (s scope) rawMatches(img string) bool {
+	if s.all {
+		return true
+	}
+	for _, p := range s.prefixes {
 		if img == p || strings.HasPrefix(img, p+"/") {
 			return true
 		}
@@ -195,13 +217,8 @@ func rawInScope(img string, scope []string) bool {
 	return false
 }
 
-func inScope(st sweep.ImageStatus, scope []string) bool {
-	for _, p := range scope {
-		if st.Ref.Matches(p) {
-			return true
-		}
-	}
-	return false
+func (s scope) matches(st sweep.ImageStatus) bool {
+	return s.all || slices.ContainsFunc(s.prefixes, st.Ref.Matches)
 }
 
 func hash(lines []string) string {

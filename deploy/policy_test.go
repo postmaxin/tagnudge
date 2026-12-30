@@ -618,7 +618,7 @@ func testDenied(t *testing.T, c *cluster) {
 
 		// Metadata.
 		{"opts a release out", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.EnabledAnnotation: nil}})},
-		{"adds extra-images", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.ExtraAnnotation: "docker.io"}})},
+		{"narrows the images followed", ruleMeta, nil, withGood(nil, obj{"annotations": obj{policy.ImagesAnnotation: "registry.example.com"}})},
 		{"forces a reconcile", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/requestedAt": "1", "reconcile.fluxcd.io/forceAt": "1"}})},
 		{"resets failure counts", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"reconcile.fluxcd.io/resetAt": "1"}})},
 		{"changes an annotation", ruleMeta, nil, withGood(nil, obj{"annotations": obj{"note": "y"}})},
