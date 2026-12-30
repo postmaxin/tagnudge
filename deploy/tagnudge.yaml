@@ -65,9 +65,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: tagnudge
-          # Build the image with the Dockerfile, push it to your registry, and
-          # set it here.
-          image: ghcr.io/postmaxin/tagnudge:VERSION
+          image: ghcr.io/postmaxin/tagnudge:v0.1.0
           # Start with --dry-run, check the logs and metrics, then remove it.
           # Never remove it on a cluster without admission-policy.yaml.
           args: ["--dry-run"]
