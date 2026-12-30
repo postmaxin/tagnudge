@@ -187,15 +187,6 @@ func TestDockerHubNamesInTheImagesAnnotation(t *testing.T) {
 			t.Errorf("%q follows redis:7 = %v, plans = %+v", prefix, got, plans)
 		}
 	}
-	hub := enabled(relA, "docker.io").scope()
-	for img, want := range map[string]bool{
-		"redis:bad tag": true, "team/app:bad tag": true, "docker.io/team/app:bad tag": true,
-		"localhost/app:bad tag": false, "reg:5000/app:bad tag": false,
-	} {
-		if got := hub.rawMatches(img); got != want {
-			t.Errorf("rawMatches(%q) = %v", img, got)
-		}
-	}
 }
 
 func TestSameNameInTwoNamespacesSkipsRelease(t *testing.T) {
@@ -217,19 +208,15 @@ func TestSameDigestUnderADifferentTagKeepsTheValue(t *testing.T) {
 	}
 }
 
-func TestUnparseableInScopeImageSkipsRelease(t *testing.T) {
-	snap := snapOf(st(relA, "Deployment", "web", own+"/shop/web:main", "sha256:9"))
-	snap.Workloads[0].Images = []string{own + "/shop/web:main", own + "/Bad Image!"}
-	snap.ParseFailed = map[string]error{own + "/Bad Image!": errors.New("bad")}
-	plans := Build(snap, []Release{enabled(relA, own)})
-	if len(plans) != 1 || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
-		t.Fatalf("plans = %+v", plans)
-	}
-	// Out of scope: does not block.
-	snap.Workloads[0].Images = []string{own + "/shop/web:main", "Not A Ref!"}
-	snap.ParseFailed = map[string]error{"Not A Ref!": errors.New("bad")}
-	if plans := Build(snap, []Release{enabled(relA, own)}); len(plans) != 1 || plans[0].Skip != "" {
-		t.Fatalf("out-of-scope parse failure blocked: %+v", plans)
+func TestUnparseableImageSkipsRelease(t *testing.T) {
+	for _, bad := range []string{own + "/Bad Image!", "docker.io/redis:bad tag", "Not A Ref!"} {
+		snap := snapOf(st(relA, "Deployment", "web", own+"/team/web:main", "sha256:9"))
+		snap.Workloads[0].Images = []string{own + "/team/web:main", bad}
+		snap.ParseFailed = map[string]error{bad: errors.New("bad reference")}
+		plans := Build(snap, []Release{enabled(relA, own)})
+		if len(plans) != 1 || plans[0].Skip == "" || len(plans[0].Workloads) != 0 {
+			t.Errorf("%s: plans = %+v", bad, plans)
+		}
 	}
 }
 
@@ -240,20 +227,5 @@ func TestAnyUnparseableImageSkipsAReleaseWithoutAnImagesAnnotation(t *testing.T)
 	plans := Build(snap, []Release{enabled(relA)})
 	if len(plans) != 1 || !strings.Contains(plans[0].Skip, "Not A Ref!") || len(plans[0].Workloads) != 0 {
 		t.Fatalf("plans = %+v", plans)
-	}
-}
-
-func TestMalformedReferenceUnderARepositoryPrefixIsInScope(t *testing.T) {
-	s := scope{prefixes: []string{"registry.example.com", "ghcr.io/team/api"}}
-	for img, want := range map[string]bool{
-		"ghcr.io/team/api:bad tag":      true,
-		"ghcr.io/team/api@sha256:short": true,
-		"ghcr.io/team/api/sub:bad tag":  true,
-		"ghcr.io/team/api-worker:bad t": false,
-		"registry.example.com:x/a":      false,
-	} {
-		if got := s.rawMatches(img); got != want {
-			t.Errorf("rawMatches(%q) = %v", img, got)
-		}
 	}
 }

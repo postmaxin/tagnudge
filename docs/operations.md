@@ -33,8 +33,8 @@ not nudged: the reason is logged each sweep and counted as
 `skipped_pull_policy`. To leave that container out instead, set the `images`
 annotation so that it does not match its image.
 
-A release is also skipped for a sweep if a followed image cannot be parsed or its
-tag looked up, or if it has same-kind, same-name workloads in several namespaces
+A release is also skipped for a sweep if any image name in it cannot be parsed, a
+followed tag cannot be looked up, or if it has same-kind, same-name workloads in several namespaces
 (the patch cannot tell them apart).
 
 ## Endpoints and dry run

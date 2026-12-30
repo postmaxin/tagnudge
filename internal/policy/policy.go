@@ -139,11 +139,12 @@ func Build(snap sweep.Snapshot, releases []Release) []Plan {
 		perWorkload := map[string][]string{} // workload ID -> digests of its in-scope images
 		skip := ""
 		cached := "" // an in-scope image a node may not pull again
-		// An in-scope image that does not parse is in no status, but acting on
-		// the release without it would drop its workload's patch.
+		// An image that does not parse cannot be matched to the annotation, and
+		// acting without it could drop its workload's patch. Its pods cannot
+		// start anyway.
 		for _, w := range workloads[rel.Ref] {
 			for _, img := range w.Images {
-				if snap.ParseFailed[img] != nil && scope.rawMatches(img) {
+				if snap.ParseFailed[img] != nil {
 					skip = "cannot parse " + img + ": " + snap.ParseFailed[img].Error()
 				}
 			}
@@ -210,31 +211,6 @@ func Build(snap sweep.Snapshot, releases []Release) []Plan {
 	}
 	sort.Slice(plans, func(i, j int) bool { return plans[i].Release.String() < plans[j].Release.String() })
 	return plans
-}
-
-// rawMatches is matches for an image string that could not be parsed.
-func (s scope) rawMatches(img string) bool {
-	if s.all {
-		return true
-	}
-	// Short names are Docker Hub's: "redis:x", "team/app:x".
-	if host, _, slash := strings.Cut(img, "/"); !slash {
-		img = "index.docker.io/library/" + img
-	} else if !strings.ContainsAny(host, ".:") && host != "localhost" {
-		img = "index.docker.io/" + img
-	}
-	img = hubHost(img)
-	for _, p := range s.prefixes {
-		if img == p || strings.HasPrefix(img, p+"/") {
-			return true
-		}
-		// p naming a repository may be followed by a bad tag or digest. A bare
-		// host may not: "reg:5000/x" is another registry than "reg".
-		if strings.Contains(p, "/") && (strings.HasPrefix(img, p+":") || strings.HasPrefix(img, p+"@")) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s scope) matches(st sweep.ImageStatus) bool {
