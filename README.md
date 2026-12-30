@@ -98,8 +98,7 @@ annotation, and no commits.
 - An opted-in release must have no `postRenderers` of its own.
 - The first nudge of a release rolls its pods once.
 - Only Deployments, StatefulSets and DaemonSets. Digest-pinned images are ignored.
-- It upgrades even to a [broken image](docs/operations.md#helm-remediation).
-- It has not been tried against a real helm-controller.
+- It upgrades even to a [broken image](docs/operations.md#when-the-new-image-is-broken).
 
 More: [operations, opting out, troubleshooting](docs/operations.md) ·
 [development](docs/development.md)

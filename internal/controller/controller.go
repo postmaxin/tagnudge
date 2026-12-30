@@ -60,7 +60,8 @@ func NewChanges(reg prometheus.Registerer) *prometheus.CounterVec {
 // Run does one pass. Sweep and metrics always happen; nudging is attempted for
 // every opted-in release every pass, because the postRenderers list is atomic
 // and another manifest can overwrite it. Re-asserting an unchanged value does
-// not roll pods. An error is returned only when the sweep itself failed.
+// not roll pods. An error is returned when the workloads or the HelmReleases
+// could not be listed, not when a single nudge failed.
 func (c *Controller) Run(ctx context.Context) error {
 	snap, err := c.Sweeper.Sweep(ctx)
 	if err != nil {
@@ -71,10 +72,11 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	releases, err := c.Releases.Releases(ctx)
 	if err != nil {
-		// Metrics are still good; acting needs the release list.
-		c.Log.Error("list helmreleases", "err", err)
-		return nil
+		// The image metrics above are still good, but nothing was nudged.
+		c.Metrics.SweepFailed()
+		return err
 	}
+	c.Metrics.Completed(snap.At)
 	for _, plan := range policy.Build(snap, releases) {
 		c.nudge(ctx, plan)
 	}
