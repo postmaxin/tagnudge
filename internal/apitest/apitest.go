@@ -35,7 +35,7 @@ func Start(t *testing.T, crd *apiextensionsv1.CustomResourceDefinition) (*envtes
 		if os.Getenv("CI") != "" {
 			t.Fatal("KUBEBUILDER_ASSETS is not set, and CI must not skip the API server tests")
 		}
-		t.Skip("KUBEBUILDER_ASSETS is not set; see README, Testing")
+		t.Skip("KUBEBUILDER_ASSETS is not set; see docs/development.md")
 	}
 	env := &envtest.Environment{CRDs: []*apiextensionsv1.CustomResourceDefinition{crd}}
 	t.Cleanup(func() {
