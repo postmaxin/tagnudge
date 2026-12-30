@@ -6,7 +6,7 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 permissions:
   contents: read
-concurrency: release # one at a time, in the order the tags were pushed
+concurrency: release # one at a time
 jobs:
   test:
     uses: ./.github/workflows/test.yml
