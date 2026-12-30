@@ -52,12 +52,11 @@ helm upgrade --install flux oci://ghcr.io/fluxcd-community/charts/flux2 \
 
 ## Install
 
-1. Build the `Dockerfile`, push the image to your registry and set it in
-   `deploy/tagnudge.yaml`. Without Prometheus Operator, delete the
-   ServiceMonitor there.
-2. `kubectl apply -f deploy/admission-policy.yaml`
-   ([why](docs/admission-policy.md)), then
-   `kubectl apply -f deploy/tagnudge.yaml`.
+1. Download `admission-policy.yaml` and `tagnudge.yaml` from the
+   [latest release](https://github.com/postmaxin/tagnudge/releases/latest).
+   Without Prometheus Operator, delete the ServiceMonitor in `tagnudge.yaml`.
+2. `kubectl apply -f admission-policy.yaml`
+   ([why](docs/admission-policy.md)), then `kubectl apply -f tagnudge.yaml`.
 3. For private registries, add [credentials](docs/registry.md).
 4. It starts with `--dry-run`. Check the logs and metrics, then remove the flag,
    never without the admission policy in place.
@@ -68,6 +67,16 @@ Every sweep, tagnudge asks each image's registry for the tag's digest. On an
 opted-in release it server-side applies a `spec.postRenderers` patch that puts a
 hash of the digests on the pod template. When a digest moves, the hash changes
 and helm-controller upgrades the release.
+
+## Or use Flux's image automation
+
+Flux can follow a moving tag too: an
+[ImagePolicy](https://fluxcd.io/flux/components/image/imagepolicies/#digest-reflection)
+with `digestReflectionPolicy: Always` reads its digest, and an
+[ImageUpdateAutomation](https://fluxcd.io/flux/components/image/imageupdateautomations/)
+commits that to Git. Use it if you want Git to record every digest, or to pick
+new version tags. tagnudge is for when pushing the tag is the deployment: one
+annotation, and no commits.
 
 ## Flags and metrics
 
