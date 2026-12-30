@@ -14,11 +14,17 @@ Both use the HelmRelease CRD in `internal/apitest/testdata/`.
 
 ## Releasing
 
-Set the new version in `deploy/tagnudge.yaml`, merge that, then push the tag:
+Set the new version in `deploy/tagnudge.yaml` and merge that. Then tag what was
+merged:
 
 ```
-git tag v0.1.0 && git push origin v0.1.0
+git fetch origin && git tag v0.1.0 origin/main && git push origin v0.1.0
 ```
 
-`.github/workflows/release.yml` runs the tests and publishes the image for amd64
-and arm64 to `ghcr.io/postmaxin/tagnudge`, as that version and as `latest`.
+`.github/workflows/release.yml` runs the tests, publishes the image for amd64 and
+arm64 to `ghcr.io/postmaxin/tagnudge`, and then creates the GitHub release with
+the manifests.
+
+After the first release only: GitHub creates the package as private, so
+[make it public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility),
+and check that `docker pull` works without a login.
