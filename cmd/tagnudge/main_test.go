@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -20,7 +22,12 @@ func (h *hostRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestDefaultsContactOnlyTheImagesOwnRegistry(t *testing.T) {
-	t.Setenv("DOCKER_CONFIG", t.TempDir()) // no credential helpers of this machine
+	// An existing config file, or the keychain goes on to look for Podman's.
+	conf := t.TempDir()
+	if err := os.WriteFile(filepath.Join(conf, "config.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", conf)
 	fs := flag.NewFlagSet("tagnudge", flag.ContinueOnError)
 	newResolver := resolverFlags(fs)
 	if err := fs.Parse(nil); err != nil {
