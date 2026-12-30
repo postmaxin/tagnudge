@@ -6,6 +6,7 @@ on:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 permissions:
   contents: read
+concurrency: release # one at a time, in the order the tags were pushed
 jobs:
   test:
     uses: ./.github/workflows/test.yml
@@ -17,8 +18,15 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - name: The manifest uses this version
+      - name: Not released yet, and the manifest uses this version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          published="$(gh release list --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName')"
+          if grep -qxF "$GITHUB_REF_NAME" <<< "$published"; then
+            echo "::error::$GITHUB_REF_NAME is already released. Release a new version."
+            exit 1
+          fi
           grep -qxF "          image: ghcr.io/$GITHUB_REPOSITORY:$GITHUB_REF_NAME" deploy/tagnudge.yaml
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -46,6 +54,5 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-              deploy/admission-policy.yaml deploy/tagnudge.yaml
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            deploy/admission-policy.yaml deploy/tagnudge.yaml
